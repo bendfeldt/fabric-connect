@@ -2433,3 +2433,543 @@ test("a cell that failed just before the cancel shows its own error", async () =
     assert.equal(result.errorName, "ValueError", state);
   }
 });
+
+/** Scripted high-concurrency API: one shared Livy session, a REPL per acquire. */
+function hcApi(
+  options: {
+    state?: (hcId: string) => string;
+    submit?: () => unknown;
+    del?: (hcId: string) => unknown;
+  } = {},
+) {
+  const log: string[] = [];
+  let acquired = 0;
+  const hc = (id: string, state: string) => ({
+    id,
+    state,
+    sessionId: "livy-1",
+    replId: `repl-${id}`,
+  });
+  const api = scriptedApi([
+    [
+      /POST .*\/highConcurrencySessions$/,
+      (request) => {
+        const body = request.body as {
+          sessionTag: string;
+          conf: Record<string, string>;
+        };
+        acquired += 1;
+        log.push(
+          `acquire hc-${acquired} ${body.sessionTag} ${body.conf["spark.highConcurrency.max"]}`,
+        );
+        return { id: `hc-${acquired}`, state: "NotStarted" };
+      },
+    ],
+    [
+      /GET .*\/highConcurrencySessions\/(hc-\d+)$/,
+      (request) => {
+        const id = /(hc-\d+)$/.exec(request.path)![1];
+        log.push(`get ${id}`);
+        return hc(id, options.state?.(id) ?? "Idle");
+      },
+    ],
+    [
+      /DELETE .*\/highConcurrencySessions\/(hc-\d+)$/,
+      (request) => {
+        const id = /(hc-\d+)$/.exec(request.path)![1];
+        log.push(`delete ${id}`);
+        return options.del?.(id) ?? {};
+      },
+    ],
+    [
+      /POST .*\/highConcurrencySessions\/livy-1\/repls\/repl-hc-\d+\/statements$/,
+      (request) => {
+        log.push(`submit ${/(repl-hc-\d+)/.exec(request.path)![1]}`);
+        return options.submit?.() ?? { id: 7, state: "available" };
+      },
+    ],
+    [
+      /GET .*\/repls\/repl-hc-\d+\/statements\/7$/,
+      () => ({
+        id: 7,
+        state: "available",
+        output: { status: "ok", data: { "text/plain": "ok" } },
+      }),
+    ],
+  ]);
+  return { api, log };
+}
+
+function hcManager(
+  api: IFabricApiClient,
+  store: SessionStore,
+): LivySessionManager {
+  return new LivySessionManager(api, store, {
+    pollIntervalMs: 0,
+    sleep: async () => undefined,
+    sessionMode: () => "highConcurrency",
+  });
+}
+
+test("high concurrency packs notebooks and files into one tag, one acquire at a time", async () => {
+  const { api, log } = hcApi();
+  const livy = hcManager(api, memoryStore());
+  const first = { ...TARGET, sessionScope: "file:///repo/First.Notebook" };
+  const second = { ...TARGET, sessionScope: "file:///repo/Second.Notebook" };
+  const results = await Promise.all(
+    [first, second, TARGET].map((target) =>
+      livy.execute(target, "1", "pyspark", NEVER_CANCELLED),
+    ),
+  );
+  assert.deepEqual(
+    results.map((result) => result.status),
+    ["ok", "ok", "ok"],
+  );
+  const acquires = log.filter((line) => line.startsWith("acquire"));
+  assert.equal(acquires.length, 3);
+  const tags = new Set(acquires.map((line) => line.split(" ")[2]));
+  assert.equal(tags.size, 1);
+  assert.match([...tags][0], /^fabric-connect-[0-9a-f]{32}$/);
+  assert.ok(acquires.every((line) => line.endsWith(" 10")));
+  // Each acquire starts only after the previous REPL is ready.
+  const order = log.filter((line) => !line.startsWith("submit"));
+  assert.deepEqual(order, [
+    acquires[0],
+    "get hc-1",
+    acquires[1],
+    "get hc-2",
+    acquires[2],
+    "get hc-3",
+  ]);
+  assert.deepEqual(log.filter((line) => line.startsWith("submit")).sort(), [
+    "submit repl-hc-1",
+    "submit repl-hc-2",
+    "submit repl-hc-3",
+  ]);
+});
+
+test("high concurrency reattaches a saved REPL and keeps isolated sessions apart", async () => {
+  const { api, log } = hcApi();
+  const store = memoryStore();
+  await hcManager(api, store).startSession(TARGET, NEVER_CANCELLED);
+  assert.equal(store.data.size, 1);
+  assert.match([...store.data.keys()][0], /^livy-hc-session\//);
+
+  const reloaded = hcManager(api, store);
+  log.length = 0;
+  const result = await reloaded.execute(
+    TARGET,
+    "1",
+    "pyspark",
+    NEVER_CANCELLED,
+  );
+  assert.equal(result.status, "ok");
+  assert.deepEqual(log, ["get hc-1", "submit repl-hc-1"]);
+  assert.equal(reloaded.hasSession(TARGET), true);
+  assert.equal(reloaded.hasSession(TARGET, "isolated"), false);
+});
+
+test("a high-concurrency REPL that dies while starting reports Fabric's reason", async () => {
+  const { api } = hcApi({ state: () => "Failed" });
+  const store = memoryStore();
+  await assert.rejects(
+    hcManager(api, store).startSession(TARGET, NEVER_CANCELLED),
+    (error: unknown) =>
+      error instanceof LivyError &&
+      error.kind === "session-start" &&
+      /state 'Failed'/.test(error.message),
+  );
+  assert.equal(store.data.size, 0);
+});
+
+test("a failed submit drops the REPL only when Fabric reports it dead", async () => {
+  let dead = false;
+  const { api, log } = hcApi({
+    state: () => (dead ? "Dead" : "Idle"),
+    submit: () =>
+      new FabricApiError("rejected", {
+        operation: "call Fabric API",
+        status: 500,
+      }),
+  });
+  const store = memoryStore();
+  const livy = hcManager(api, store);
+  await assert.rejects(
+    livy.execute(TARGET, "1", "pyspark", NEVER_CANCELLED),
+    (error: unknown) => error instanceof FabricApiError && error.status === 500,
+  );
+  assert.equal(livy.hasSession(TARGET), true);
+
+  dead = true;
+  await assert.rejects(
+    livy.execute(TARGET, "1", "pyspark", NEVER_CANCELLED),
+    (error: unknown) =>
+      error instanceof LivyError && error.kind === "session-expired",
+  );
+  assert.equal(livy.hasSession(TARGET), false);
+  assert.equal(log.filter((line) => line.startsWith("acquire")).length, 1);
+});
+
+test("restart acquires the new REPL before deleting the old; stop deletes it", async () => {
+  const { api, log } = hcApi();
+  const livy = hcManager(api, memoryStore());
+  await livy.startSession(TARGET, NEVER_CANCELLED);
+  log.length = 0;
+  await livy.restartSession(TARGET, NEVER_CANCELLED);
+  assert.deepEqual(
+    log.map((line) => line.split(" ").slice(0, 2).join(" ")),
+    ["acquire hc-2", "get hc-2", "delete hc-1"],
+  );
+  log.length = 0;
+  await livy.stopSession(TARGET);
+  assert.deepEqual(log, ["delete hc-2"]);
+  assert.equal(livy.hasSession(TARGET), false);
+});
+
+test("isolated restart still stops the old session before starting a new one", async () => {
+  const log: string[] = [];
+  let started = 0;
+  const api = scriptedApi([
+    [
+      /POST .*\/sessions$/,
+      () => {
+        started += 1;
+        log.push(`start ${started}`);
+        return { id: started, state: "idle" };
+      },
+    ],
+    [/GET .*\/sessions\/\d+$/, () => ({ state: "idle" })],
+    [
+      /DELETE .*\/sessions\/\d+$/,
+      (request) => {
+        log.push(`delete ${/(\d+)$/.exec(request.path)![1]}`);
+        return {};
+      },
+    ],
+  ]);
+  const livy = manager(api, memoryStore());
+  await livy.startSession(TARGET, NEVER_CANCELLED);
+  await livy.restartSession(TARGET, NEVER_CANCELLED);
+  assert.deepEqual(log, ["start 1", "delete 1", "start 2"]);
+  assert.ok(api.calls.every((call) => !/highConcurrency/.test(call.path)));
+});
+
+test("a high-concurrency REPL that answers 404 is dropped and re-acquired", async () => {
+  let gone = true;
+  const { api, log } = hcApi({
+    submit: () =>
+      gone
+        ? new FabricApiError("gone", {
+            operation: "call Fabric API",
+            status: 404,
+          })
+        : undefined,
+  });
+  const livy = hcManager(api, memoryStore());
+  await assert.rejects(
+    livy.execute(TARGET, "1", "pyspark", NEVER_CANCELLED),
+    (error: unknown) =>
+      error instanceof LivyError && error.kind === "session-expired",
+  );
+  gone = false;
+  assert.equal(
+    (await livy.execute(TARGET, "1", "pyspark", NEVER_CANCELLED)).status,
+    "ok",
+  );
+  assert.equal(log.filter((line) => line.startsWith("acquire")).length, 2);
+});
+
+test("high-concurrency tags differ per wheel and carry the Environment conf", async () => {
+  const { api } = hcApi();
+  const livy = hcManager(api, memoryStore());
+  const withEnvironment = { ...TARGET, environmentId: "env-1" };
+  const wheel = (key: string) => ({
+    key,
+    requiresFreshSession: true,
+    createStatements: async function* () {
+      yield { code: "setup", kind: "pyspark" };
+    },
+  });
+  await livy.execute(withEnvironment, "1", "pyspark", NEVER_CANCELLED);
+  await livy.execute(
+    withEnvironment,
+    "1",
+    "pyspark",
+    NEVER_CANCELLED,
+    undefined,
+    "user",
+    wheel("wheel:a"),
+  );
+  const bodies = api.calls
+    .filter((call) => call.method === "POST" && /Sessions$/.test(call.path))
+    .map(
+      (call) =>
+        call.body as { sessionTag: string; conf: Record<string, string> },
+    );
+  assert.equal(bodies.length, 2);
+  assert.notEqual(bodies[0].sessionTag, bodies[1].sessionTag);
+  for (const body of bodies) {
+    assert.equal(body.conf["spark.highConcurrency.max"], "10");
+    assert.match(body.conf["spark.fabric.environmentDetails"], /env-1/);
+  }
+});
+
+test("cancelling a run queued behind another notebook's acquire returns at once", async () => {
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => (release = resolve));
+  let waiting = true;
+  const { api, log } = hcApi({
+    state: () => (waiting ? "AcquiringHighConcurrencySession" : "Idle"),
+  });
+  const livy = new LivySessionManager(api, memoryStore(), {
+    pollIntervalMs: 0,
+    sleep: () => ready,
+    sessionMode: () => "highConcurrency",
+  });
+  const first = livy.startSession(
+    { ...TARGET, sessionScope: "file:///repo/First.Notebook" },
+    NEVER_CANCELLED,
+  );
+  let cancel!: () => void;
+  const token = {
+    isCancellationRequested: false,
+    onCancellationRequested: (listener: () => void) => {
+      cancel = () => {
+        token.isCancellationRequested = true;
+        listener();
+      };
+      return { dispose: () => undefined };
+    },
+  };
+  const second = livy.startSession(
+    { ...TARGET, sessionScope: "file:///repo/Second.Notebook" },
+    token,
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  cancel();
+  await assert.rejects(
+    second,
+    (error: unknown) =>
+      error instanceof LivyError && error.kind === "cancelled",
+  );
+  assert.equal(log.filter((line) => line.startsWith("acquire")).length, 1);
+  // A later run still waits for the first acquire, not for the cancelled one.
+  const third = livy.startSession(
+    { ...TARGET, sessionScope: "file:///repo/Third.Notebook" },
+    NEVER_CANCELLED,
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(log.filter((line) => line.startsWith("acquire")).length, 1);
+  waiting = false;
+  release();
+  await Promise.all([first, third]);
+  // The cancelled run's queued acquire ended without a request.
+  assert.equal(log.filter((line) => line.startsWith("acquire")).length, 2);
+});
+
+test("a REPL acquired after a stop is released, not leaked", async () => {
+  const store = memoryStore();
+  const { api, log } = hcApi();
+  const livy: LivySessionManager = hcManager(
+    {
+      request: (options: FabricRequestOptions) => {
+        if (options.method === "POST" && /Sessions$/.test(options.path)) {
+          void livy.stopSession(TARGET);
+        }
+        return api.request(options);
+      },
+    } as IFabricApiClient,
+    store,
+  );
+  await assert.rejects(
+    livy.startSession(TARGET, NEVER_CANCELLED),
+    (error: unknown) =>
+      error instanceof LivyError && error.kind === "cancelled",
+  );
+  assert.deepEqual(log.slice(1), ["delete hc-1"]);
+  assert.equal(store.data.size, 0);
+});
+
+test("a failed high-concurrency restart keeps the old REPL instead of deleting it", async () => {
+  const { api, log } = hcApi({
+    state: (id) => (id === "hc-2" ? "Failed" : "Idle"),
+  });
+  const livy = hcManager(api, memoryStore());
+  await livy.startSession(TARGET, NEVER_CANCELLED);
+  await assert.rejects(livy.restartSession(TARGET, NEVER_CANCELLED));
+  assert.ok(!log.includes("delete hc-1"));
+  assert.equal(livy.hasSession(TARGET), true);
+  log.length = 0;
+  assert.equal(
+    (await livy.execute(TARGET, "1", "pyspark", NEVER_CANCELLED)).status,
+    "ok",
+  );
+  assert.deepEqual(log, ["get hc-1", "submit repl-hc-1"]);
+});
+
+test("a cancelled high-concurrency restart restores the old REPL and releases the new one", async () => {
+  const { api, log } = hcApi({
+    state: (id) => (id === "hc-1" ? "Idle" : "AcquiringHighConcurrencySession"),
+  });
+  const token = {
+    isCancellationRequested: false,
+    onCancellationRequested: () => ({ dispose: () => undefined }),
+  };
+  const livy = new LivySessionManager(api, memoryStore(), {
+    pollIntervalMs: 0,
+    sleep: async () => {
+      token.isCancellationRequested = log.includes("get hc-2");
+    },
+    sessionMode: () => "highConcurrency",
+  });
+  await livy.startSession(TARGET, NEVER_CANCELLED);
+  await assert.rejects(
+    livy.restartSession(TARGET, token),
+    (error: unknown) =>
+      error instanceof LivyError && error.kind === "cancelled",
+  );
+  assert.ok(log.includes("delete hc-2"));
+  assert.ok(!log.includes("delete hc-1"));
+  log.length = 0;
+  await livy.execute(TARGET, "1", "pyspark", NEVER_CANCELLED);
+  assert.deepEqual(log, ["get hc-1", "submit repl-hc-1"]);
+});
+
+test("stopping during a high-concurrency restart deletes the old REPL for good", async () => {
+  let livy!: LivySessionManager;
+  let stopped: Promise<void> | undefined;
+  const { api, log } = hcApi({
+    state: (id) => {
+      if (id === "hc-2" && stopped === undefined) {
+        stopped = livy.stopSession(TARGET);
+      }
+      return "Idle";
+    },
+  });
+  livy = hcManager(api, memoryStore());
+  await livy.startSession(TARGET, NEVER_CANCELLED);
+  await assert.rejects(livy.restartSession(TARGET, NEVER_CANCELLED));
+  await stopped;
+  assert.ok(log.includes("delete hc-1"));
+  assert.ok(log.includes("delete hc-2"));
+  assert.equal(livy.hasSession(TARGET), false);
+});
+
+test("a Stop while a failed restart releases its new REPL still deletes the old one", async () => {
+  let livy!: LivySessionManager;
+  let stopped: Promise<void> | undefined;
+  const { api, log } = hcApi({
+    state: (id) => (id === "hc-1" ? "Idle" : "AcquiringHighConcurrencySession"),
+    del: (id) => {
+      if (id === "hc-2" && stopped === undefined) {
+        stopped = livy.stopSession(TARGET);
+      }
+      return undefined;
+    },
+  });
+  const token = {
+    isCancellationRequested: false,
+    onCancellationRequested: () => ({ dispose: () => undefined }),
+  };
+  livy = new LivySessionManager(api, memoryStore(), {
+    pollIntervalMs: 0,
+    sleep: async () => {
+      token.isCancellationRequested = log.includes("get hc-2");
+    },
+    sessionMode: () => "highConcurrency",
+  });
+  await livy.startSession(TARGET, NEVER_CANCELLED);
+  await assert.rejects(livy.restartSession(TARGET, token));
+  assert.ok(stopped !== undefined, "Stop ran while the new REPL was released");
+  await stopped;
+  assert.ok(log.includes("delete hc-1"));
+  assert.equal(livy.hasSession(TARGET), false);
+});
+
+test("Stop during a restart deletes the new REPL even when deleting the old one fails", async () => {
+  let livy!: LivySessionManager;
+  let stopped: Promise<void> | undefined;
+  const { api, log } = hcApi({
+    state: (id) => {
+      if (id === "hc-2" && stopped === undefined) {
+        stopped = livy.stopSession(TARGET);
+      }
+      return "Idle";
+    },
+    del: (id) =>
+      id === "hc-1"
+        ? new FabricApiError("boom", {
+            operation: "call Fabric API",
+            status: 500,
+          })
+        : undefined,
+  });
+  livy = hcManager(api, memoryStore());
+  await livy.startSession(TARGET, NEVER_CANCELLED);
+  await assert.rejects(livy.restartSession(TARGET, NEVER_CANCELLED));
+  await assert.rejects(
+    stopped!,
+    (error: unknown) => error instanceof FabricApiError && error.status === 500,
+  );
+  assert.ok(log.includes("delete hc-2"));
+});
+
+test("overlapping high-concurrency restarts release every replaced REPL", async () => {
+  const { api, log } = hcApi();
+  const livy = hcManager(api, memoryStore());
+  await livy.startSession(TARGET, NEVER_CANCELLED);
+  await Promise.all([
+    livy.restartSession(TARGET, NEVER_CANCELLED),
+    livy.restartSession(TARGET, NEVER_CANCELLED),
+  ]);
+  assert.deepEqual(log.filter((line) => line.startsWith("delete")).sort(), [
+    "delete hc-1",
+    "delete hc-2",
+  ]);
+  log.length = 0;
+  await livy.execute(TARGET, "1", "pyspark", NEVER_CANCELLED);
+  assert.deepEqual(log, ["submit repl-hc-3"]);
+});
+
+test("cancelling a restart queued behind another restart returns at once", async () => {
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => (release = resolve));
+  let waiting = true;
+  const { api, log } = hcApi({
+    state: (id) =>
+      id === "hc-1" || !waiting ? "Idle" : "AcquiringHighConcurrencySession",
+  });
+  let gate = false;
+  const livy = new LivySessionManager(api, memoryStore(), {
+    pollIntervalMs: 0,
+    sleep: () => (gate ? ready : Promise.resolve()),
+    sessionMode: () => "highConcurrency",
+  });
+  await livy.startSession(TARGET, NEVER_CANCELLED);
+  gate = true;
+  const first = livy.restartSession(TARGET, NEVER_CANCELLED);
+  let cancel!: () => void;
+  const token = {
+    isCancellationRequested: false,
+    onCancellationRequested: (listener: () => void) => {
+      cancel = () => {
+        token.isCancellationRequested = true;
+        listener();
+      };
+      return { dispose: () => undefined };
+    },
+  };
+  const second = livy.restartSession(TARGET, token);
+  await new Promise((resolve) => setImmediate(resolve));
+  cancel();
+  await assert.rejects(
+    second,
+    (error: unknown) =>
+      error instanceof LivyError && error.kind === "cancelled",
+  );
+  waiting = false;
+  release();
+  await first;
+  assert.equal(log.filter((line) => line.startsWith("acquire")).length, 2);
+  assert.ok(log.includes("delete hc-1"));
+});

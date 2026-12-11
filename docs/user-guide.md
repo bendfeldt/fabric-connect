@@ -194,13 +194,16 @@ notebook; invoking the command again reveals the existing panel.
 same as the portal's Lakehouse pane, for the active Fabric notebook or the
 notebook selected in **Repo** (named in the view title):
 
-- **Attached to this notebook** — its Lakehouses, the default first with a
-  yellow star.
+- **Attached to this notebook** — its Lakehouses, the default first. The
+  default shows a **link** icon once Fabric confirms it exists (it appears
+  in a workspace listing, or a read of it succeeds), otherwise a plain
+  Lakehouse icon. The view's refresh button checks again.
 - One group per **accessible workspace**, each listing its
   Lakehouses when expanded; attached ones are checked. Signed out: a
   **Sign In** link instead of a list.
 - Inline buttons: **Attach to Notebook** (+), **Set as Default Lakehouse**
-  (star) and **Detach from Notebook** (×). Several Lakehouses can be
+  (link, only on Lakehouses known to exist in Fabric) and **Detach from
+  Notebook** (×). Several Lakehouses can be
   attached; the first one attached becomes the default, and the default
   is what Spark SQL and relative paths resolve against.
 - **Browse a Lakehouse:** expand a Lakehouse row into its OneLake
@@ -219,7 +222,7 @@ Each action writes the notebook file's metadata
 including the default's workspace) and saves it, without opening an
 editor when the notebook is not open; when it is open in the notebook
 editor, `Ctrl+Z` there undoes the change. Repo lists a notebook's attached Lakehouses under it,
-read-only (default starred); change them in the Lakehouses view. Fabric
+read-only (the same icons); change them in the Lakehouses view. Fabric
 Connect never creates a Lakehouse.
 
 ## 5. Select an execution host
@@ -237,6 +240,13 @@ the status bar), then pick:
 The workspace determines the capacity. A workspace on a known paused
 capacity is refused; there is no separate capacity-selection step. The host
 is saved and reused until you select another one.
+
+After sign-in (and on a tenant change) the saved host is checked against
+Fabric with two reads. If its workspace or Lakehouse no longer exists, the
+host is **removed** and a warning offers **Select Execution Host**. If the
+workspace moved to another capacity, the capacity ID follows it (the old capacity's name, SKU
+and your capacity label are dropped). When Fabric cannot answer (no access,
+expired sign-in, offline) the host is kept.
 
 The selection is saved under the compatibility key `"compute"` in your
 gitignored `.fabric/local.json` (the extension warns if that file is not in
@@ -359,10 +369,27 @@ Session behavior:
 To end a session explicitly, run **`Fabric: Stop Livy Session`** with the
 notebook active; with no Fabric notebook active, it stops the session that
 plain files run on (the selected execution host).
-**`Fabric: Restart Livy Session`** stops the notebook's session and starts a
+**`Fabric: Restart Livy Session`** replaces the notebook's session with a
 fresh one. **`Fabric: Show Livy Sessions`** lists the active sessions on the
 host Lakehouse (including ones left running by other windows) and stops the
 ones you pick.
+
+**Session mode: high concurrency.** By default every notebook starts its
+own Livy session (**Isolated**). Run **`Fabric: Session Mode`** (or click
+_Session mode_ in the Configuration view) and pick **High concurrency** to
+share one Spark session: each notebook, and plain files, then get their own
+[high-concurrency](https://learn.microsoft.com/en-us/fabric/data-engineering/high-concurrency-livy)
+REPL packed into one Livy session per host Lakehouse and Environment. Only
+the first run pays the cold start. Variables, imports and Python state stay
+per notebook; Spark resources are shared, and session-wide effects (such
+as Spark settings) may be visible to the other notebooks. Up to 10 notebooks share one session; more start another.
+Fabric treats packing as a hint, so other clients or a full session can
+still start a second one. In this mode, Stop releases only the active
+notebook's REPL (releasing the last one ends the shared session); Restart
+starts the new REPL before releasing the old one. The monitoring hub shows
+the shared session as `HC_<Lakehouse>_<Livy session ID>`. When you switch
+modes, you are offered to stop the active notebook's session of the
+previous mode. Notebooks using a different Local wheel never share a session.
 
 **Cell magics.** A cell starting with `%%sql`, `%%pyspark`, `%%spark` or
 `%%sparkr` runs as that language, as in the portal. `%%configure` is not
@@ -552,11 +579,12 @@ views:
 - **Capacity name** — Configuration → Execution host → Capacity shows the
   capacity's real name. It comes from Fabric's capacity list, else Power
   BI's. Both only give it to people with rights on the capacity itself;
-  otherwise it reads `Capacity <id prefix>`, the tooltip says why (and,
+  otherwise it shows the capacity's full ID, as the Fabric capacity
+  settings and admin portal show it; the tooltip says why (and,
   if listing failed, the HTTP status and service message), and the pencil
   (**Name This Capacity…**) lets you give it a name, saved in your
   gitignored `.fabric/local.json`. A real name found later replaces the
-  placeholder automatically.
+  ID automatically.
 - **Repo** — your repo's Fabric items, inside the folders that lead to
   them on disk. A folder holding a `.platform` file is a Fabric item,
   shown by its display name and type, with its own files under it and
@@ -657,35 +685,36 @@ not guarantee cleanup; see [Security and data](security.md).
 
 ## Command reference
 
-| Command                                            | What it does                                                   |
-| -------------------------------------------------- | -------------------------------------------------------------- |
-| `Fabric: Sign In`                                  | Sign this repo in with a Microsoft account (remembered)        |
-| `Fabric: Switch Tenant`                            | Sign this repo in to another tenant with the same account      |
-| `Fabric: Sign Out`                                 | This repo forgets its sign-in                                  |
-| `Fabric: Account…`                                 | Account menu (the status bar item)                             |
-| `Fabric: Name This Capacity…`                      | Save a local name when the real capacity name is not visible   |
-| `Fabric: Open File as Fabric Notebook`             | Open any `.ipynb` with the Fabric notebook editor              |
-| `Fabric: Manage Lakehouses for Active Notebook`    | Browse, attach/detach Lakehouses; set the default              |
-| `Fabric: Bind Notebook's Default Lakehouse…`       | Bind the default locally without editing notebook metadata     |
-| `Fabric: Unbind Notebook's Default Lakehouse`      | Remove this notebook's local binding                           |
-| `Fabric: Open as Notebook`                         | Switch a source-format notebook back from text                 |
-| `Fabric: Open as Text`                             | Reopen a notebook as editable text                             |
-| `Fabric: Open Changes as Text`                     | Show the HEAD/working-tree text diff including metadata        |
-| `Fabric: Run All Cells`                            | Run all source-text notebook cells                             |
-| `Fabric: Run Cell`                                 | Run a source-text cell from its code lens                      |
-| `Fabric: Run All Above`                            | Run preceding source-text code cells and the current cell      |
-| `Fabric: Python Modules (Local, Wheel, or Remote)` | Select working-tree, workspace-wheel, or installed packages    |
-| `Fabric: Stop Livy Session`                        | Stop the active notebook's (or execution host's) Livy session  |
-| `Fabric: Restart Livy Session`                     | Stop and immediately start a fresh session                     |
-| `Fabric: Show Livy Sessions`                       | List active sessions on the host Lakehouse; stop selected ones |
-| `Fabric: Run File on Fabric`                       | Run the active (or selected) Python/SQL/Scala/R file           |
-| `Fabric: Run Selection on Fabric`                  | Run the selection or current line                              |
-| `Fabric: Run Spark Job Definition`                 | Run a local `*.SparkJobDefinition` folder as a Livy batch      |
-| `Fabric: Run Query File`                           | Run a `.kql` / `.dax` / `.graphql` file against its bound item |
-| `Fabric: Change Query Target`                      | Re-pick the item a query file runs against                     |
-| `Fabric: New API Notebook`                         | Open a new `.fabnb` REST API notebook                          |
-| `Fabric: Select Execution Host…`                   | Pick a workspace, Lakehouse and optional Environment           |
-| `Fabric: Disconnect Execution Host`                | Remove the saved execution host                                |
+| Command                                               | What it does                                                   |
+| ----------------------------------------------------- | -------------------------------------------------------------- |
+| `Fabric: Sign In`                                     | Sign this repo in with a Microsoft account (remembered)        |
+| `Fabric: Switch Tenant`                               | Sign this repo in to another tenant with the same account      |
+| `Fabric: Sign Out`                                    | This repo forgets its sign-in                                  |
+| `Fabric: Account…`                                    | Account menu (the status bar item)                             |
+| `Fabric: Name This Capacity…`                         | Save a local name when the real capacity name is not visible   |
+| `Fabric: Open File as Fabric Notebook`                | Open any `.ipynb` with the Fabric notebook editor              |
+| `Fabric: Manage Lakehouses for Active Notebook`       | Browse, attach/detach Lakehouses; set the default              |
+| `Fabric: Bind Notebook's Default Lakehouse…`          | Bind the default locally without editing notebook metadata     |
+| `Fabric: Unbind Notebook's Default Lakehouse`         | Remove this notebook's local binding                           |
+| `Fabric: Open as Notebook`                            | Switch a source-format notebook back from text                 |
+| `Fabric: Open as Text`                                | Reopen a notebook as editable text                             |
+| `Fabric: Open Changes as Text`                        | Show the HEAD/working-tree text diff including metadata        |
+| `Fabric: Run All Cells`                               | Run all source-text notebook cells                             |
+| `Fabric: Run Cell`                                    | Run a source-text cell from its code lens                      |
+| `Fabric: Run All Above`                               | Run preceding source-text code cells and the current cell      |
+| `Fabric: Python Modules (Local, Wheel, or Remote)`    | Select working-tree, workspace-wheel, or installed packages    |
+| `Fabric: Stop Livy Session`                           | Stop the active notebook's (or execution host's) Livy session  |
+| `Fabric: Restart Livy Session`                        | Replace the session with a fresh one                           |
+| `Fabric: Session Mode (Isolated or High Concurrency)` | One session per notebook, or a shared high-concurrency session |
+| `Fabric: Show Livy Sessions`                          | List active sessions on the host Lakehouse; stop selected ones |
+| `Fabric: Run File on Fabric`                          | Run the active (or selected) Python/SQL/Scala/R file           |
+| `Fabric: Run Selection on Fabric`                     | Run the selection or current line                              |
+| `Fabric: Run Spark Job Definition`                    | Run a local `*.SparkJobDefinition` folder as a Livy batch      |
+| `Fabric: Run Query File`                              | Run a `.kql` / `.dax` / `.graphql` file against its bound item |
+| `Fabric: Change Query Target`                         | Re-pick the item a query file runs against                     |
+| `Fabric: New API Notebook`                            | Open a new `.fabnb` REST API notebook                          |
+| `Fabric: Select Execution Host…`                      | Pick a workspace, Lakehouse and optional Environment           |
+| `Fabric: Disconnect Execution Host`                   | Remove the saved execution host                                |
 
 View actions use shorter labels: Repo has **Refresh**, **Run on Fabric**,
 **Open .platform** and **Edit Item Metadata…**; Lakehouses has **Refresh**,
@@ -730,13 +759,14 @@ support this descriptor; this does not emulate all Fabric notebook utilities.
 
 ## Settings
 
-| Setting                            | Default | Effect                                                                                                                                                                  |
-| ---------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fabric-connect.debugLogging`      | `false` | Log redacted Fabric API requests/responses (retries included) to the **Fabric Connect** output channel                                                                  |
-| `fabric-connect.sourceRoots`       | `[]`    | Explicit workspace-relative Python source folders; in Local mode an empty list uses supported `pyproject.toml` roots, else existing `src`                               |
-| `fabric-connect.pythonModules`     | `auto`  | Resource-scoped `auto`, `local`, `wheel` or `remote`; `auto` selects Local only when `sourceRoots` is non-empty, otherwise Remote                                       |
-| `fabric-connect.localWheel`        | `""`    | Resource-scoped workspace-relative `.whl` path used by Wheel mode                                                                                                       |
-| `fabric-connect.variableLibraries` | `{}`    | Workspace-scoped selection of one library mapped to explicit variable-name arrays; forward active workspace configuration through the private notebook execution bridge |
+| Setting                            | Default    | Effect                                                                                                                                                                  |
+| ---------------------------------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fabric-connect.debugLogging`      | `false`    | Log redacted Fabric API requests/responses (retries included) to the **Fabric Connect** output channel                                                                  |
+| `fabric-connect.sourceRoots`       | `[]`       | Explicit workspace-relative Python source folders; in Local mode an empty list uses supported `pyproject.toml` roots, else existing `src`                               |
+| `fabric-connect.pythonModules`     | `auto`     | Resource-scoped `auto`, `local`, `wheel` or `remote`; `auto` selects Local only when `sourceRoots` is non-empty, otherwise Remote                                       |
+| `fabric-connect.localWheel`        | `""`       | Resource-scoped workspace-relative `.whl` path used by Wheel mode                                                                                                       |
+| `fabric-connect.sessionMode`       | `isolated` | `isolated` (a Livy session per notebook) or `highConcurrency` (notebooks and files share one session through high-concurrency REPLs)                                    |
+| `fabric-connect.variableLibraries` | `{}`       | Workspace-scoped selection of one library mapped to explicit variable-name arrays; forward active workspace configuration through the private notebook execution bridge |
 
 HTTP paths are redacted and execution diagnostics use fixed labels, local
 sequence numbers, timings and outcomes. Runtime errors and ordinary cell

@@ -44,6 +44,7 @@ import {
   lakehouseTreeItem,
   unboundDefaultTreeItem,
 } from "./lakehousesView";
+import type { LakehouseLiveness } from "./lakehouseLiveness";
 
 export type RepoNode =
   | { kind: "folder"; uri: vscode.Uri; insideItem: boolean }
@@ -90,7 +91,12 @@ export class RepoView
     private readonly lakehouseName: (id: string) => string | undefined,
     /** Logical IDs from the repo and this machine's bindings. */
     private readonly sources?: AttachmentSources,
+    /** Whether Lakehouses exist in Fabric; drives the link icon. */
+    private readonly liveness?: LakehouseLiveness,
   ) {
+    if (liveness !== undefined) {
+      this.disposables.push(liveness.onDidChange(() => this.refreshSoon()));
+    }
     if (workspaceRoot !== undefined) {
       // Created, deleted or renamed files and edited .platform files.
       const all = vscode.workspace.createFileSystemWatcher(
@@ -151,6 +157,8 @@ export class RepoView
           node,
           this.lakehouseName(node.lakehouse.id),
           true,
+          false,
+          this.liveness?.isLive(node.lakehouse.id),
         );
       case "unboundDefault":
         return unboundDefaultTreeItem(node, true);
@@ -230,9 +238,17 @@ export class RepoView
           node.content === undefined
             ? undefined
             : await readAttachments(node.content, this.sources);
-        return attachments === undefined || node.content === undefined
-          ? files
-          : [...attachedNodes(node.content, attachments), ...files];
+        if (attachments === undefined || node.content === undefined) {
+          return files;
+        }
+        const rows = attachedNodes(node.content, attachments);
+        this.liveness?.check(
+          rows.flatMap((row) =>
+            row.kind === "lakehouse" ? [row.lakehouse] : [],
+          ),
+          (lakehouse) => lakehouse.workspaceId,
+        );
+        return [...rows, ...files];
       }
       return [];
     } catch (error) {

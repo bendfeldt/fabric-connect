@@ -99,7 +99,7 @@ export async function listCapacities(
  * The capacities behind the user's workspaces, plus any others they can
  * list. Workspace members usually cannot list `/capacities` (it needs
  * admin or contributor rights on the capacity), yet every workspace names
- * its `capacityId`; such capacities appear as `Capacity <id prefix>` with
+ * its `capacityId`; such capacities appear as their full ID with
  * state "Unknown", so they can still be seen and selected.
  */
 export function capacitiesFromWorkspaces(
@@ -175,8 +175,7 @@ export function mergeCapacities(
         merged.set(key, capacity);
         continue;
       }
-      const named = (c: CapacityInfo) =>
-        c.displayName !== c.id && !isPlaceholderName(c);
+      const named = (c: CapacityInfo) => !isPlaceholderName(c);
       merged.set(key, {
         id: seen.id,
         displayName:
@@ -192,15 +191,24 @@ export function mergeCapacities(
   return [...merged.values()];
 }
 
-/** True for the `Capacity <id prefix>` name given to capacities not listed. */
+/**
+ * True when a capacity has no real name: its full ID (shown for capacities
+ * the user cannot list), or the `Capacity <id prefix>` earlier versions saved.
+ */
 export function isPlaceholderName(
   capacity: Pick<CapacityInfo, "id" | "displayName">,
 ): boolean {
-  return capacity.displayName === placeholderName(capacity.id);
+  const name = capacity.displayName.toLowerCase();
+  const id = capacity.id.toLowerCase();
+  return name === id || name === `capacity ${id.slice(0, 8)}`;
 }
 
+/**
+ * The name for a capacity Fabric does not name to this user: its full ID,
+ * exactly as the Fabric capacity settings and admin portal show it.
+ */
 function placeholderName(id: string): string {
-  return `Capacity ${id.slice(0, 8)}`;
+  return id;
 }
 
 /**

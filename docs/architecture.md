@@ -35,7 +35,8 @@ Notebook editor / source-text code lens / file or selection
   -> resolve tenant and Lakehouse host
   -> prepare cell language and local %run expansion
 -> prepare a Local source bundle or keyed Local wheel setup
-  -> acquire/reuse/reattach a Livy session and bootstrap display()
+  -> acquire/reuse/reattach a Livy session (or high-concurrency REPL)
+     and bootstrap display()
   -> serialize statements through the session queue
   -> submit and poll through FabricApiClient
   -> decode text, tables and errors into notebook/output/results UI
@@ -48,6 +49,35 @@ remote Spark Connect `spark` object. Microsoft describes
 [Livy sessions and batches](https://learn.microsoft.com/en-us/fabric/data-engineering/api-livy-overview)
 as Spark compute associated with a Lakehouse, without requiring notebook or
 Spark Job Definition items.
+
+### Session modes
+
+`fabric-connect.sessionMode` selects how runs share Spark, read once per
+session operation by `LivySessionManager` so every caller (notebooks,
+files, Explorer previews and session commands) agrees:
+
+- **Isolated** (default): one standard Livy session per notebook URI, and
+  one for plain files, per tenant/workspace/Lakehouse/Environment.
+- **High concurrency**: Fabric's
+  [high-concurrency Livy API](https://learn.microsoft.com/en-us/fabric/data-engineering/high-concurrency-livy).
+  Each notebook (and the plain-file runner) acquires its own REPL via
+  `POST …/highConcurrencySessions`, polls until the REPL has a Livy session
+  and REPL ID, then runs statements at
+  `…/highConcurrencySessions/{livySessionId}/repls/{replId}/statements`.
+  Every acquire for a host sends the same hashed `sessionTag` and the same
+  `conf` (`spark.highConcurrency.max` = `HC_MAX_REPLS`, plus the Environment),
+  so Fabric packs the REPLs into one Livy session. A fresh-session setup
+  (a Local wheel) adds its key to the tag, so different wheels never share
+  a Livy session. Acquires for one tag are serialized in the client because
+  Fabric documents that rapid concurrent acquires may start extra sessions;
+  other clients or a full session can still cause a second one.
+  Restart acquires the new REPL before deleting the old one, because
+  deleting the last REPL ends the shared Livy session; restarts of one
+  notebook queue, and a failed restart keeps the old REPL. Cancelling a
+  queued acquire or restart returns at once without a request. Saved REPL handles
+  use a separate `livy-hc-session/…` workspace-state key. A failed submit
+  asks Fabric for the HC session; only a 404 or a `Dead`/`Killed`/`Failed`
+  state drops the handle.
 
 ### Host and tenant resolution
 

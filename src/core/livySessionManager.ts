@@ -12,7 +12,11 @@
  *    traceback, exactly as the portal shows it.
  */
 
-import { LIVY_API_VERSION, NETWORK_OUTAGE_GRACE_MS } from "./constants";
+import {
+  HC_MAX_REPLS,
+  LIVY_API_VERSION,
+  NETWORK_OUTAGE_GRACE_MS,
+} from "./constants";
 import { AuthError, FabricApiError, LivyError } from "./errors";
 import {
   ExecutionDiagnostics,
@@ -31,6 +35,18 @@ export interface LivyTarget {
   /** Fabric Environment (libraries, Spark settings); starter pool if absent. */
   readonly environmentId?: string;
   readonly sessionScope?: string;
+}
+
+/**
+ * `isolated`: one standard Livy session per notebook (and one for files).
+ * `highConcurrency`: one Fabric high-concurrency REPL per notebook, packed
+ * into a shared Livy session per host through a `sessionTag`.
+ */
+export type SessionMode = "isolated" | "highConcurrency";
+
+/** A target with the session mode resolved once per public operation. */
+interface SessionTarget extends LivyTarget {
+  readonly mode: SessionMode;
 }
 
 export interface LivyStatementResult {
@@ -56,7 +72,8 @@ export interface LivySessionSetup {
 }
 
 export interface ILivySessionManager {
-  hasSession(target: LivyTarget): boolean;
+  /** `mode` overrides the configured mode, e.g. to find the previous one's. */
+  hasSession(target: LivyTarget, mode?: SessionMode): boolean;
   execute(
     target: LivyTarget,
     code: string,
@@ -68,7 +85,12 @@ export interface ILivySessionManager {
   ): Promise<LivyStatementResult>;
   /** Starts (or reattaches to) the session now, e.g. right after a restart. */
   startSession(target: LivyTarget, token: CancelToken): Promise<void>;
-  stopSession(target: LivyTarget): Promise<void>;
+  /**
+   * Replaces the target's session. A high-concurrency REPL is acquired
+   * before the old one is deleted, so the shared Livy session survives.
+   */
+  restartSession(target: LivyTarget, token: CancelToken): Promise<void>;
+  stopSession(target: LivyTarget, mode?: SessionMode): Promise<void>;
   /** Stops a session by its Livy ID (e.g. an orphan from the session list). */
   stopSessionById(target: LivyTarget, livyId: string): Promise<void>;
   dispose(): Promise<void>;
@@ -170,6 +192,22 @@ const SESSION_DEAD_STATES = new Set([
 ]);
 const STATEMENT_FINAL_STATES = new Set(["available", "error", "cancelled"]);
 
+/** A Fabric high-concurrency session: one REPL in a shared Livy session. */
+interface HcSessionInfo {
+  id?: RawLivyId;
+  state?: string;
+  /** The underlying Livy session; absent until the REPL is ready. */
+  sessionId?: RawLivyId | null;
+  replId?: RawLivyId | null;
+  fabricSessionStateInfo?: { state?: string; errorMessage?: string | null };
+}
+
+const HC_STARTING_STATES = new Set([
+  "NotStarted",
+  "AcquiringHighConcurrencySession",
+]);
+const HC_DEAD_STATES = new Set(["Dead", "Killed", "Failed", "Deleting"]);
+
 export interface LivySessionManagerOptions {
   readonly logger?: ApiClientLogger;
   readonly now?: () => number;
@@ -182,6 +220,8 @@ export interface LivySessionManagerOptions {
    * bootstrap does not fail the user's statement.
    */
   readonly bootstrap?: { readonly code: string; readonly kind: string };
+  /** The configured session mode, read once per operation (default isolated). */
+  readonly sessionMode?: () => SessionMode;
 }
 
 export class LivySessionManager implements ILivySessionManager {
@@ -189,12 +229,33 @@ export class LivySessionManager implements ILivySessionManager {
   /** Per-session promise chain: executions queue instead of racing. */
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly activeSetups = new Map<string, string>();
+  /** High-concurrency session ID → the Livy session and REPL it runs in. */
+  private readonly hcRepls = new Map<
+    string,
+    { readonly livySessionId: string; readonly replId: string }
+  >();
+  /**
+   * In-flight high-concurrency acquires per `sessionTag`. Fabric packs a
+   * REPL into an existing Livy session only once that session exists, so
+   * acquires for one tag wait for the previous one instead of racing a
+   * second cold start.
+   */
+  private readonly hcAcquires = new Map<string, Promise<unknown>>();
+  /**
+   * Session key → the REPL a high-concurrency restart is replacing. Kept
+   * until the new REPL is ready, so a failed restart restores it and a Stop
+   * meanwhile deletes it.
+   */
+  private readonly replaced = new Map<string, string>();
+  /** Session key → the high-concurrency restart in flight; they queue. */
+  private readonly replacements = new Map<string, Promise<unknown>>();
   private readonly pollIntervalMs: number;
   private readonly sessionStartTimeoutMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly bootstrap?: { readonly code: string; readonly kind: string };
   private readonly logger?: ApiClientLogger;
   private readonly now?: () => number;
+  private readonly sessionMode: () => SessionMode;
 
   constructor(
     private readonly api: IFabricApiClient,
@@ -209,19 +270,39 @@ export class LivySessionManager implements ILivySessionManager {
     this.bootstrap = options.bootstrap;
     this.logger = options.logger;
     this.now = options.now;
+    this.sessionMode = options.sessionMode ?? (() => "isolated");
   }
 
-  hasSession(target: LivyTarget): boolean {
-    return this.store.get(sessionKey(target)) !== undefined;
+  private resolve(target: LivyTarget, mode?: SessionMode): SessionTarget {
+    return { ...target, mode: mode ?? this.sessionMode() };
+  }
+
+  hasSession(target: LivyTarget, mode?: SessionMode): boolean {
+    return this.store.get(sessionKey(this.resolve(target, mode))) !== undefined;
   }
 
   async startSession(target: LivyTarget, token: CancelToken): Promise<void> {
+    const resolved = this.resolve(target);
+    await this.traceAcquire((diagnostics) =>
+      this.getOrCreateSession(resolved, token, diagnostics),
+    );
+  }
+
+  async restartSession(target: LivyTarget, token: CancelToken): Promise<void> {
+    const resolved = this.resolve(target);
+    await this.traceAcquire(
+      async (diagnostics) =>
+        (await this.replaceSession(resolved, token, diagnostics)).sessionId,
+    );
+  }
+
+  private async traceAcquire(
+    acquire: (diagnostics: ExecutionDiagnostics) => Promise<string>,
+  ): Promise<void> {
     const diagnostics = new ExecutionDiagnostics(this.logger, this.now);
     let outcome: ExecutionOutcome = "error";
     try {
-      await diagnostics.measure("session.acquire", () =>
-        this.getOrCreateSession(target, token, diagnostics),
-      );
+      await diagnostics.measure("session.acquire", () => acquire(diagnostics));
       outcome = "ok";
     } catch (error) {
       outcome = executionFailureOutcome(error);
@@ -232,8 +313,10 @@ export class LivySessionManager implements ILivySessionManager {
   }
 
   async stopSessionById(target: LivyTarget, livyId: string): Promise<void> {
-    const key = sessionKey(target);
-    if (this.store.get(key) === livyId) {
+    const resolved = this.resolve(target);
+    const key = sessionKey(resolved);
+    const tracked = this.store.get(key);
+    if (resolved.mode === "isolated" && tracked === livyId) {
       await this.stopSession(target);
       return;
     }
@@ -244,10 +327,16 @@ export class LivySessionManager implements ILivySessionManager {
         tenantId: target.tenantId,
       });
     } catch (cause) {
-      if (cause instanceof FabricApiError && cause.status === 404) {
-        return; // already gone — nothing to stop
+      if (!isGone(cause)) {
+        throw cause; // it may still run: keep tracking it
       }
-      throw cause;
+    }
+    if (
+      tracked !== undefined &&
+      this.hcRepls.get(tracked)?.livySessionId === livyId
+    ) {
+      // The shared Livy session is gone, and with it this REPL.
+      this.forgetSession(resolved, tracked);
     }
   }
 
@@ -260,10 +349,11 @@ export class LivySessionManager implements ILivySessionManager {
     role: StatementRole = "user",
     setup?: LivySessionSetup,
   ): Promise<LivyStatementResult> {
+    const resolved = this.resolve(target);
     const trace =
       diagnostics ?? new ExecutionDiagnostics(this.logger, this.now);
     const endQueue = trace.begin(`queue.${role}`);
-    const key = sessionKey(target);
+    const key = sessionKey(resolved);
     const previous = this.queues.get(key) ?? Promise.resolve();
     const run = previous
       .catch(() => undefined) // one failed cell must not poison the queue
@@ -272,7 +362,7 @@ export class LivySessionManager implements ILivySessionManager {
         let outcome: ExecutionOutcome = "error";
         try {
           const result = await this.executeNow(
-            target,
+            resolved,
             code,
             kind,
             token,
@@ -295,19 +385,51 @@ export class LivySessionManager implements ILivySessionManager {
     return run;
   }
 
-  async stopSession(target: LivyTarget): Promise<void> {
-    const key = sessionKey(target);
+  async stopSession(target: LivyTarget, mode?: SessionMode): Promise<void> {
+    const resolved = this.resolve(target, mode);
+    const key = sessionKey(resolved);
     const sessionId = this.store.get(key);
+    const replacing = this.replaced.get(key);
+    this.replaced.delete(key);
+    this.forgetSession(resolved, sessionId);
+    // Both are attempted, so one failed delete cannot leak the other REPL.
+    const results = await Promise.allSettled(
+      [...new Set([sessionId, replacing])]
+        .filter((id): id is string => id !== undefined)
+        .map((id) => this.deleteSession(resolved, id)),
+    );
+    const failed = results.find((result) => result.status === "rejected");
+    if (failed !== undefined) {
+      throw failed.reason;
+    }
+  }
+
+  /** Drops the tracked session locally; nothing is sent to Fabric. */
+  private forgetSession(
+    target: SessionTarget,
+    sessionId: string | undefined,
+  ): void {
+    const key = sessionKey(target);
     this.sessions.delete(key);
     this.store.set(key, undefined);
     this.clearSetupState(target, sessionId);
-    if (sessionId === undefined) {
-      return;
+    if (sessionId !== undefined) {
+      this.hcRepls.delete(sessionId);
     }
+  }
+
+  private async deleteSession(
+    target: SessionTarget,
+    sessionId: string,
+  ): Promise<void> {
+    const path =
+      target.mode === "highConcurrency"
+        ? `${livyBase(target)}/highConcurrencySessions/${sessionId}`
+        : `${livyBase(target)}/sessions/${sessionId}`;
     try {
       await this.api.request({
         method: "DELETE",
-        path: `${livyBase(target)}/sessions/${sessionId}`,
+        path,
         tenantId: target.tenantId,
       });
     } catch (cause) {
@@ -318,6 +440,95 @@ export class LivySessionManager implements ILivySessionManager {
     }
   }
 
+  /**
+   * Replaces the target's session. Isolated: stop, then start. High
+   * concurrency: acquire the new REPL first, then delete the old one, so
+   * deleting the last REPL never tears the shared Livy session down. If the
+   * new REPL fails, the old one stays tracked (the next run reattaches it
+   * if it is still alive) instead of being deleted or leaked.
+   */
+  private async replaceSession(
+    target: SessionTarget,
+    token: CancelToken,
+    diagnostics: ExecutionDiagnostics,
+    packKey?: string,
+  ): Promise<{ session: Promise<string>; sessionId: string }> {
+    if (target.mode === "isolated") {
+      await this.stopSession(target, target.mode);
+      const session = this.getOrCreateSession(
+        target,
+        token,
+        diagnostics,
+        packKey,
+      );
+      return { session, sessionId: await session };
+    }
+    // One restart per key at a time, so each sees the REPL the previous left.
+    return this.runQueued(
+      this.replacements,
+      sessionKey(target),
+      target,
+      token,
+      () => this.replaceHc(target, token, diagnostics, packKey),
+    );
+  }
+
+  private async replaceHc(
+    target: SessionTarget,
+    token: CancelToken,
+    diagnostics: ExecutionDiagnostics,
+    packKey: string | undefined,
+  ): Promise<{ session: Promise<string>; sessionId: string }> {
+    this.throwIfCancelled(token, target);
+    const key = sessionKey(target);
+    const old = this.store.get(key);
+    const oldRepl = old === undefined ? undefined : this.hcRepls.get(old);
+    this.forgetSession(target, old);
+    if (old !== undefined) {
+      this.replaced.set(key, old);
+    }
+    const session = this.getOrCreateSession(
+      target,
+      token,
+      diagnostics,
+      packKey,
+    );
+    let sessionId: string;
+    try {
+      sessionId = await session;
+    } catch (error) {
+      // Unless a Stop already took the old REPL, keep it: deleting it could
+      // end the shared Livy session. A new REPL still starting is released.
+      if (old !== undefined && this.replaced.get(key) === old) {
+        this.replaced.delete(key);
+        const pending = this.store.get(key);
+        if (!this.sessions.has(key)) {
+          // Restore before any await, so a Stop meanwhile finds the old REPL.
+          this.store.set(key, old);
+          if (oldRepl !== undefined) {
+            this.hcRepls.set(old, oldRepl);
+          }
+          if (pending !== undefined && pending !== old) {
+            this.hcRepls.delete(pending);
+            await this.deleteSession(target, pending).catch(() => undefined);
+          }
+        } else {
+          // A newer session already replaced it: release, don't orphan, it.
+          await this.deleteSession(target, old).catch(() => undefined);
+        }
+      }
+      throw error;
+    }
+    if (old !== undefined && this.replaced.get(key) === old) {
+      this.replaced.delete(key);
+      if (old !== sessionId) {
+        // Best effort: an undeleted REPL ends with the Livy session's timeout.
+        await this.deleteSession(target, old).catch(() => undefined);
+      }
+    }
+    return { session, sessionId };
+  }
+
   async dispose(): Promise<void> {
     // Sessions are intentionally left running on dispose: reattachment on
     // the next VS Code reload reuses them (matching portal behavior)
@@ -325,10 +536,13 @@ export class LivySessionManager implements ILivySessionManager {
     this.sessions.clear();
     this.queues.clear();
     this.activeSetups.clear();
+    this.hcRepls.clear();
+    this.replaced.clear();
+    this.replacements.clear();
   }
 
   private async executeNow(
-    target: LivyTarget,
+    target: SessionTarget,
     code: string,
     kind: string,
     token: CancelToken,
@@ -340,7 +554,10 @@ export class LivySessionManager implements ILivySessionManager {
     const key = sessionKey(target);
     const previousSession = this.sessions.get(key);
     const previousSessionId = this.store.get(key);
-    let session = this.getOrCreateSession(target, token, diagnostics);
+    // A fresh-session setup (a wheel) packs only with the same setup.
+    const packKey =
+      setup?.requiresFreshSession === true ? setup.key : undefined;
+    let session = this.getOrCreateSession(target, token, diagnostics, packKey);
     let sessionId = await diagnostics.measure("session.acquire", () => session);
     const reusedSession =
       previousSessionId === sessionId ||
@@ -350,9 +567,10 @@ export class LivySessionManager implements ILivySessionManager {
       reusedSession &&
       this.activeSetupFor(target, sessionId) !== setup.key
     ) {
-      await this.stopSession(target);
-      session = this.getOrCreateSession(target, token, diagnostics);
-      sessionId = await diagnostics.measure("session.acquire", () => session);
+      ({ session, sessionId } = await diagnostics.measure(
+        "session.acquire",
+        () => this.replaceSession(target, token, diagnostics, packKey),
+      ));
     }
     if (setup !== undefined) {
       if (this.activeSetupFor(target, sessionId) !== setup.key) {
@@ -393,7 +611,7 @@ export class LivySessionManager implements ILivySessionManager {
   }
 
   private async executeStatement(
-    target: LivyTarget,
+    target: SessionTarget,
     sessionId: string,
     session: Promise<string>,
     code: string,
@@ -402,7 +620,7 @@ export class LivySessionManager implements ILivySessionManager {
     diagnostics: ExecutionDiagnostics,
     role: StatementRole,
   ): Promise<LivyStatementResult> {
-    const base = livyBase(target);
+    const repl = this.replPath(target, sessionId);
 
     let statement: LivyStatement;
     try {
@@ -411,14 +629,14 @@ export class LivySessionManager implements ILivySessionManager {
         () =>
           this.api.request<LivyStatement>({
             method: "POST",
-            path: `${base}/sessions/${sessionId}/statements`,
+            path: `${repl}/statements`,
             tenantId: target.tenantId,
             body: { code, kind },
           }),
       );
       statement = response.body;
     } catch (cause) {
-      throw this.classifySessionLoss(
+      throw await this.classifySessionLoss(
         cause,
         target,
         sessionId,
@@ -448,7 +666,7 @@ export class LivySessionManager implements ILivySessionManager {
   }
 
   private activeSetupFor(
-    target: LivyTarget,
+    target: SessionTarget,
     sessionId: string,
   ): string | undefined {
     const cacheKey = this.setupCacheKey(target, sessionId);
@@ -475,12 +693,12 @@ export class LivySessionManager implements ILivySessionManager {
     return undefined;
   }
 
-  private setupCacheKey(target: LivyTarget, sessionId: string): string {
+  private setupCacheKey(target: SessionTarget, sessionId: string): string {
     return `${sessionKey(target)}\n${sessionId}`;
   }
 
   private clearSetupState(
-    target: LivyTarget,
+    target: SessionTarget,
     sessionId: string | undefined,
   ): void {
     this.store.set(`${sessionKey(target)}/setup-state`, undefined);
@@ -490,13 +708,13 @@ export class LivySessionManager implements ILivySessionManager {
   }
 
   private async pollStatement(
-    target: LivyTarget,
+    target: SessionTarget,
     sessionId: string,
     statementId: string,
     token: CancelToken,
     session: Promise<string> | undefined,
   ): Promise<LivyStatementResult> {
-    const base = livyBase(target);
+    const repl = this.replPath(target, sessionId);
     const now = this.now ?? Date.now;
     let outageSince: number | undefined;
     for (;;) {
@@ -507,7 +725,7 @@ export class LivySessionManager implements ILivySessionManager {
       try {
         const response = await this.api.request<LivyStatement>({
           method: "GET",
-          path: `${base}/sessions/${sessionId}/statements/${statementId}`,
+          path: `${repl}/statements/${statementId}`,
           tenantId: target.tenantId,
         });
         statement = response.body;
@@ -521,7 +739,7 @@ export class LivySessionManager implements ILivySessionManager {
             continue;
           }
         }
-        throw this.classifySessionLoss(
+        throw await this.classifySessionLoss(
           cause,
           target,
           sessionId,
@@ -571,11 +789,11 @@ export class LivySessionManager implements ILivySessionManager {
    * may have just finished.
    */
   private async cancelStatement(
-    target: LivyTarget,
+    target: SessionTarget,
     sessionId: string,
     statementId: string,
   ): Promise<LivyStatementResult> {
-    const path = `${livyBase(target)}/sessions/${sessionId}/statements/${statementId}`;
+    const path = `${this.replPath(target, sessionId)}/statements/${statementId}`;
     try {
       await this.api.request({
         method: "POST",
@@ -636,9 +854,10 @@ export class LivySessionManager implements ILivySessionManager {
   }
 
   private getOrCreateSession(
-    target: LivyTarget,
+    target: SessionTarget,
     token: CancelToken,
     diagnostics: ExecutionDiagnostics,
+    packKey?: string,
   ): Promise<string> {
     const key = sessionKey(target);
     const existing = this.sessions.get(key);
@@ -648,7 +867,9 @@ export class LivySessionManager implements ILivySessionManager {
     // Register this generation before acquisition can write persisted state.
     const created: Promise<string> = Promise.resolve()
       .then(() =>
-        this.attachOrStartSession(target, token, diagnostics, created),
+        target.mode === "highConcurrency"
+          ? this.attachOrAcquireHc(target, token, diagnostics, created, packKey)
+          : this.attachOrStartSession(target, token, diagnostics, created),
       )
       .then(async (sessionId) => {
         this.throwIfSuperseded(target, created);
@@ -666,7 +887,7 @@ export class LivySessionManager implements ILivySessionManager {
   }
 
   private async runBootstrap(
-    target: LivyTarget,
+    target: SessionTarget,
     sessionId: string,
     token: CancelToken,
     diagnostics: ExecutionDiagnostics,
@@ -680,7 +901,7 @@ export class LivySessionManager implements ILivySessionManager {
       const response = await diagnostics.measure("bootstrap.submit", () =>
         this.api.request<LivyStatement>({
           method: "POST",
-          path: `${livyBase(target)}/sessions/${sessionId}/statements`,
+          path: `${this.replPath(target, sessionId)}/statements`,
           tenantId: target.tenantId,
           body: { code: bootstrap.code, kind: bootstrap.kind },
         }),
@@ -704,8 +925,255 @@ export class LivySessionManager implements ILivySessionManager {
     }
   }
 
+  /** Where a session's statements live: a Livy session, or an HC REPL. */
+  private replPath(target: SessionTarget, sessionId: string): string {
+    if (target.mode === "isolated") {
+      return `${livyBase(target)}/sessions/${sessionId}`;
+    }
+    const repl = this.hcRepls.get(sessionId);
+    if (repl === undefined) {
+      throw new LivyError(
+        "The high-concurrency session has no known Livy session or REPL.",
+        {
+          operation: "execute cell",
+          entity: `high-concurrency session ${sessionId}`,
+          kind: "protocol",
+          remediation:
+            "Run 'Fabric: Restart Livy Session' (or stop it), then run the code again.",
+        },
+      );
+    }
+    return `${livyBase(target)}/highConcurrencySessions/${repl.livySessionId}/repls/${repl.replId}`;
+  }
+
+  /**
+   * High concurrency: reattach to the saved REPL if it is alive, else
+   * acquire a new one under the host's `sessionTag` so Fabric packs it into
+   * the shared Livy session.
+   */
+  private async attachOrAcquireHc(
+    target: SessionTarget,
+    token: CancelToken,
+    diagnostics: ExecutionDiagnostics,
+    acquisition: Promise<string>,
+    packKey: string | undefined,
+  ): Promise<string> {
+    this.throwIfSuperseded(target, acquisition);
+    const key = sessionKey(target);
+    const persisted = this.store.get(key);
+    if (persisted !== undefined) {
+      const reattached = await diagnostics.measure(
+        "session.reattach",
+        async () => {
+          let hc: HcSessionInfo | undefined;
+          try {
+            hc =
+              (
+                await this.api.request<HcSessionInfo>({
+                  method: "GET",
+                  path: `${livyBase(target)}/highConcurrencySessions/${persisted}`,
+                  tenantId: target.tenantId,
+                })
+              ).body ?? undefined;
+          } catch (cause) {
+            // Only a REPL that is gone (404) is replaced.
+            if (!isGone(cause)) {
+              throw this.savedSessionCheckError(cause, target, persisted);
+            }
+            return undefined;
+          }
+          if (hc === undefined || HC_DEAD_STATES.has(hc.state ?? "")) {
+            return undefined;
+          }
+          return this.waitForHcReady(target, persisted, token, acquisition, hc);
+        },
+        (id) => (id === undefined ? "error" : "ok"),
+      );
+      if (reattached !== undefined) {
+        return reattached;
+      }
+      this.throwIfSuperseded(target, acquisition);
+      if (this.store.get(key) === persisted) {
+        this.store.set(key, undefined);
+        this.clearSetupState(target, persisted);
+        this.hcRepls.delete(persisted);
+      }
+    }
+
+    const tag = hcSessionTag(target, packKey);
+    return diagnostics.measure("session.start", () =>
+      // Fabric packs a REPL only into a session that already exists, so
+      // acquires for one tag wait for the previous one to be ready.
+      this.runQueued(this.hcAcquires, tag, target, token, async () => {
+        this.throwIfCancelled(token, target);
+        this.throwIfSuperseded(target, acquisition);
+        let hc: HcSessionInfo;
+        try {
+          const response = await this.api.request<HcSessionInfo>({
+            method: "POST",
+            path: `${livyBase(target)}/highConcurrencySessions`,
+            tenantId: target.tenantId,
+            body: hcRequestBody(target, tag),
+          });
+          hc = response.body;
+        } catch (cause) {
+          throw this.sessionStartError(cause, target);
+        }
+        const hcId = livyId(hc?.id);
+        if (hcId === undefined) {
+          throw new LivyError(
+            `The Livy API accepted the high-concurrency session request but returned no session ID.${responseKeys(hc)}`,
+            {
+              operation: "start Livy session",
+              entity: hostEntity(target),
+              kind: "protocol",
+              remediation:
+                "Run the cell again; if it persists, switch 'Fabric: Session Mode' to Isolated.",
+            },
+          );
+        }
+        if (this.sessions.get(key) !== acquisition) {
+          // Stopped or restarted meanwhile: release the REPL just created.
+          await this.deleteSession(target, hcId).catch(() => undefined);
+        }
+        this.throwIfSuperseded(target, acquisition);
+        this.store.set(key, hcId);
+        return this.waitForHcReady(target, hcId, token, acquisition, hc);
+      }),
+    );
+  }
+
+  /**
+   * Runs `work` after the previous work queued under `key`. A cancel while
+   * waiting returns at once; the queued `work` then starts by checking the
+   * token and ends without a request. Later work chains on this run even
+   * after its caller cancelled, so the entry goes only once it settled.
+   */
+  private async runQueued<T>(
+    queue: Map<string, Promise<unknown>>,
+    key: string,
+    target: SessionTarget,
+    token: CancelToken,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    this.throwIfCancelled(token, target);
+    const previous = queue.get(key) ?? Promise.resolve();
+    const run = previous.then(
+      () => work(),
+      () => work(),
+    );
+    queue.set(key, run);
+    const settle = () => {
+      if (queue.get(key) === run) {
+        queue.delete(key);
+      }
+    };
+    run.then(settle, settle);
+    let subscription: { dispose(): void } | undefined;
+    const cancelled = new Promise<never>((_, reject) => {
+      subscription = token.onCancellationRequested(() =>
+        reject(this.cancelledError(target)),
+      );
+    });
+    try {
+      return await Promise.race([run, cancelled]);
+    } finally {
+      subscription?.dispose();
+    }
+  }
+
+  /** Polls a high-concurrency session until its REPL is ready. */
+  private async waitForHcReady(
+    target: SessionTarget,
+    hcId: string,
+    token: CancelToken,
+    acquisition: Promise<string>,
+    initial: HcSessionInfo | undefined,
+  ): Promise<string> {
+    const deadline = Date.now() + this.sessionStartTimeoutMs;
+    let hc = initial;
+    for (;;) {
+      this.throwIfCancelled(token, target);
+      this.throwIfSuperseded(target, acquisition);
+      if (hc === undefined) {
+        try {
+          hc = (
+            await this.api.request<HcSessionInfo>({
+              method: "GET",
+              path: `${livyBase(target)}/highConcurrencySessions/${hcId}`,
+              tenantId: target.tenantId,
+            })
+          ).body;
+        } catch (cause) {
+          throw this.sessionStartError(cause, target);
+        }
+      }
+      const state = hc?.state ?? "";
+      if (HC_DEAD_STATES.has(state)) {
+        const key = sessionKey(target);
+        if (
+          this.sessions.get(key) === acquisition &&
+          this.store.get(key) === hcId
+        ) {
+          this.store.set(key, undefined);
+          this.clearSetupState(target, hcId);
+        }
+        const reason = hc?.fabricSessionStateInfo?.errorMessage;
+        throw new LivyError(
+          `The high-concurrency session for this code entered state '${state}' before becoming ready.` +
+            (typeof reason === "string" && reason.length > 0
+              ? ` Fabric said: ${reason.slice(0, 500)}`
+              : ""),
+          {
+            operation: "start Livy session",
+            entity: `high-concurrency session ${hcId} on ${hostEntity(target)}`,
+            kind: "session-start",
+            remediation:
+              "Check that the workspace capacity is running and its Spark pool exists, then run the cell again.",
+          },
+        );
+      }
+      const livySessionId = livyId(hc?.sessionId);
+      const replId = livyId(hc?.replId);
+      if (
+        livySessionId !== undefined &&
+        replId !== undefined &&
+        !HC_STARTING_STATES.has(state)
+      ) {
+        this.hcRepls.set(hcId, { livySessionId, replId });
+        return hcId;
+      }
+      if (state === "Idle") {
+        throw new LivyError(
+          "The high-concurrency session is ready but its Livy session or REPL ID is missing or not a plain ID.",
+          {
+            operation: "start Livy session",
+            entity: `high-concurrency session ${hcId}`,
+            kind: "protocol",
+            remediation:
+              "Switch 'Fabric: Session Mode' to Isolated and report the issue.",
+          },
+        );
+      }
+      if (Date.now() >= deadline) {
+        throw new LivyError(
+          "Timed out waiting for the high-concurrency session to become ready.",
+          {
+            operation: "start Livy session",
+            entity: `high-concurrency session ${hcId}`,
+            kind: "session-start",
+            remediation:
+              "The capacity may be under heavy load or starting cold. Wait a moment and run the cell again.",
+          },
+        );
+      }
+      await this.sleep(this.pollIntervalMs);
+      hc = undefined;
+    }
+  }
+
   private async attachOrStartSession(
-    target: LivyTarget,
+    target: SessionTarget,
     token: CancelToken,
     diagnostics: ExecutionDiagnostics,
     acquisition: Promise<string>,
@@ -795,7 +1263,7 @@ export class LivySessionManager implements ILivySessionManager {
   }
 
   private async waitForSessionReady(
-    target: LivyTarget,
+    target: SessionTarget,
     sessionId: string,
     token: CancelToken,
     acquisition: Promise<string>,
@@ -863,7 +1331,7 @@ export class LivySessionManager implements ILivySessionManager {
    */
   private savedSessionCheckError(
     cause: unknown,
-    target: LivyTarget,
+    target: SessionTarget,
     sessionId: string,
   ): LivyError {
     if (cause instanceof LivyError) {
@@ -890,7 +1358,7 @@ export class LivySessionManager implements ILivySessionManager {
     );
   }
 
-  private sessionStartError(cause: unknown, target: LivyTarget): LivyError {
+  private sessionStartError(cause: unknown, target: SessionTarget): LivyError {
     if (cause instanceof LivyError) {
       return cause;
     }
@@ -939,56 +1407,103 @@ export class LivySessionManager implements ILivySessionManager {
     });
   }
 
-  private classifySessionLoss(
+  private async classifySessionLoss(
     cause: unknown,
-    target: LivyTarget,
+    target: SessionTarget,
     sessionId: string,
     session: Promise<string> | undefined,
     phase: "submit" | "poll",
-  ): LivyError | unknown {
-    if (
-      cause instanceof FabricApiError &&
-      (cause.status === 404 ||
-        (phase === "submit" &&
-          cause.status === 400 &&
-          isTerminalSessionRejection(cause, target, sessionId)))
-    ) {
-      const key = sessionKey(target);
-      if (session !== undefined && this.sessions.get(key) === session) {
-        this.sessions.delete(key);
-        if (this.store.get(key) === sessionId) {
-          this.store.set(key, undefined);
-          this.clearSetupState(target, sessionId);
-        }
-      }
-      const detail = cause.message.split(" Next step:")[0];
-      return new LivyError(
-        `The Livy session expired or was stopped while the cell was running. Details: ${detail}`,
-        {
-          operation: "execute cell",
-          entity: `session ${sessionId}`,
-          kind: "session-expired",
-          remediation:
-            "Run the setup code again, then retry the failed code; the next run starts a fresh session.",
-          cause,
-        },
-      );
+  ): Promise<unknown> {
+    if (!(await this.isSessionLost(cause, target, sessionId, phase))) {
+      return cause;
     }
-    return cause;
+    const key = sessionKey(target);
+    if (session !== undefined && this.sessions.get(key) === session) {
+      this.sessions.delete(key);
+      if (this.store.get(key) === sessionId) {
+        this.store.set(key, undefined);
+        this.clearSetupState(target, sessionId);
+      }
+      this.hcRepls.delete(sessionId);
+    }
+    const detail =
+      cause instanceof Error ? cause.message.split(" Next step:")[0] : "";
+    return new LivyError(
+      `The Livy session expired or was stopped while the cell was running. Details: ${detail}`,
+      {
+        operation: "execute cell",
+        entity: `session ${sessionId}`,
+        kind: "session-expired",
+        remediation:
+          "Run the setup code again, then retry the failed code; the next run starts a fresh session.",
+        cause,
+      },
+    );
   }
 
-  private throwIfCancelled(token: CancelToken, target: LivyTarget): void {
-    if (token.isCancellationRequested) {
-      throw new LivyError("Execution was cancelled before it started.", {
-        operation: "execute cell",
-        entity: hostEntity(target),
-        kind: "cancelled",
-      });
+  /**
+   * A 404 always means the session is gone. Isolated: a recognized
+   * terminal-state 400 on submit too. High concurrency: the REPL's own
+   * error text is not documented, so a failed submit asks Fabric whether
+   * the HC session is gone or dead instead of matching text.
+   */
+  private async isSessionLost(
+    cause: unknown,
+    target: SessionTarget,
+    sessionId: string,
+    phase: "submit" | "poll",
+  ): Promise<boolean> {
+    if (isGone(cause)) {
+      return true;
     }
+    if (target.mode === "isolated") {
+      return (
+        phase === "submit" &&
+        cause instanceof FabricApiError &&
+        cause.status === 400 &&
+        isTerminalSessionRejection(cause, target, sessionId)
+      );
+    }
+    if (
+      phase !== "submit" ||
+      isNetworkFailure(cause) ||
+      cause instanceof AuthError ||
+      (cause instanceof FabricApiError && cause.status === 401)
+    ) {
+      return false;
+    }
+    try {
+      const hc = (
+        await this.api.request<HcSessionInfo>({
+          method: "GET",
+          path: `${livyBase(target)}/highConcurrencySessions/${sessionId}`,
+          tenantId: target.tenantId,
+        })
+      ).body;
+      return (
+        hc === undefined || hc === null || HC_DEAD_STATES.has(hc.state ?? "")
+      );
+    } catch (error) {
+      return isGone(error);
+    }
+  }
+
+  private throwIfCancelled(token: CancelToken, target: SessionTarget): void {
+    if (token.isCancellationRequested) {
+      throw this.cancelledError(target);
+    }
+  }
+
+  private cancelledError(target: SessionTarget): LivyError {
+    return new LivyError("Execution was cancelled before it started.", {
+      operation: "execute cell",
+      entity: hostEntity(target),
+      kind: "cancelled",
+    });
   }
 
   private throwIfSuperseded(
-    target: LivyTarget,
+    target: SessionTarget,
     acquisition: Promise<string>,
   ): void {
     if (this.sessions.get(sessionKey(target)) !== acquisition) {
@@ -1044,14 +1559,51 @@ function variableLibraryHint(
   return "Fabric Connect runs local code in a Lakehouse Livy session, not a deployed Fabric notebook. Variable Library resolution reported missing notebook runtime state; this may be a runtime-context limitation or stale Fabric state. Compare the same call in a deployed notebook in the intended workspace. If it only fails over Livy, report the compatibility issue; if it also fails in Fabric, check the notebook state, library workspace and active value set. No configuration fallback was applied.";
 }
 
-function sessionKey(target: LivyTarget): string {
+function sessionKey(target: SessionTarget): string {
   const environment =
     target.environmentId === undefined ? "" : `/${target.environmentId}`;
   const scope =
     target.sessionScope === undefined
       ? ""
       : `/notebook-${createHash("sha256").update(target.sessionScope).digest("hex")}`;
-  return `livy-session/${target.tenantId}/${target.workspaceId}/${target.lakehouseId}${environment}${scope}`;
+  const prefix =
+    target.mode === "highConcurrency" ? "livy-hc-session" : "livy-session";
+  return `${prefix}/${target.tenantId}/${target.workspaceId}/${target.lakehouseId}${environment}${scope}`;
+}
+
+/**
+ * The `sessionTag` Fabric packs REPLs by: one per host and Environment, and
+ * per fresh-session setup (a wheel), so different wheels never share a
+ * Livy session. A hash: the tag is visible to Fabric, the IDs need not be.
+ */
+function hcSessionTag(target: LivyTarget, packKey: string | undefined): string {
+  const hash = createHash("sha256")
+    .update(
+      [
+        target.tenantId,
+        target.workspaceId,
+        target.lakehouseId,
+        target.environmentId ?? "",
+        packKey ?? "",
+      ].join("\n"),
+    )
+    .digest("hex");
+  return `fabric-connect-${hash.slice(0, 32)}`;
+}
+
+/** The same conf on every acquire, so Fabric can pack the REPLs together. */
+function hcRequestBody(
+  target: LivyTarget,
+  sessionTag: string,
+): Record<string, unknown> {
+  const environment = sessionRequestBody(target).conf;
+  return {
+    sessionTag,
+    conf: {
+      "spark.highConcurrency.max": String(HC_MAX_REPLS),
+      ...(typeof environment === "object" ? environment : {}),
+    },
+  };
 }
 
 /** Attaches the Environment the way Fabric documents it for Livy sessions. */

@@ -19,7 +19,7 @@ const nextLakehouseId = "55555555-5555-5555-5555-555555555555";
 const environmentId = "66666666-6666-6666-6666-666666666666";
 const nextEnvironmentId = "77777777-7777-7777-7777-777777777777";
 const localFile = path.join(temp, ".fabric", "local.json");
-const errors = [], executedCommands = [], quickPickTitles = [];
+const errors = [], executedCommands = [], quickPickTitles = [], warnings = [];
 let messageHandler, applied = true, saved = true;
 const notebookUri = {
   fsPath: path.join(temp, "Example.Notebook", "notebook-content.ipynb"),
@@ -47,6 +47,7 @@ const vscode = {
     }
   },
   ThemeIcon: class { constructor(id) { this.id = id; } },
+  ThemeColor: class { constructor(id) { this.id = id; } },
   ViewColumn: { Beside: 2 },
   WorkspaceEdit: class {
     set(uri, edits) { this.uri = uri; this.edits = edits; }
@@ -68,7 +69,7 @@ const vscode = {
     onDidChangeActiveTextEditor: () => disposable(),
     createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
     async showInformationMessage(_message, ...items) { return items.at(-1); },
-    async showWarningMessage() {},
+    async showWarningMessage(message) { warnings.push(message); },
     async showErrorMessage(message) { errors.push(message); },
     async showInputBox() { return "My capacity"; },
     async showQuickPick(items, options = {}) {
@@ -90,7 +91,7 @@ Module._load = function(request, parent, isMain) {
 };
 const { ComputeConnection } = require(sourceRoot + "/vscode/computeConnection.js");
 const { LakehousePanel } = require(sourceRoot + "/vscode/lakehousePanel.js");
-const { LakehousesView } = require(sourceRoot + "/vscode/lakehousesView.js");
+const { LakehousesView, lakehouseTreeItem } = require(sourceRoot + "/vscode/lakehousesView.js");
 const { LakehouseBindingStore } = require(sourceRoot + "/vscode/lakehouseBindingStore.js");
 const { readComputeProfile, writeComputeProfile } = require(sourceRoot + "/core/computeProfile.js");
 const { getLakehouseAttachments } = require(sourceRoot + "/core/notebookCodec.js");
@@ -159,6 +160,18 @@ function hostFixture(state = "Active") {
     throw new Error("Unexpected request: " + options.path);
   } };
   return new ComputeConnection(api, temp, async () => tenantId);
+}
+function probeFixture(respond) {
+  return new ComputeConnection({ async request(options) {
+    const answer = respond(options.path);
+    if (answer instanceof Error) throw answer;
+    return { body: answer };
+  } }, temp, async () => tenantId);
+}
+
+function apiError(status) {
+  const { FabricApiError } = require(sourceRoot + "/core/errors.js");
+  return new FabricApiError("x", { operation: "call Fabric API", status });
 }
 async function panelFixture(bound = true) {
   const bindings = new LakehouseBindingStore(temp);
@@ -410,5 +423,148 @@ test("Lakehouse panel Make default works outside the repo without a binding", ()
     assert.equal(errors.length, 0);
     assert.equal(getLakehouseAttachments(notebook.metadata.fabricRoot).defaultLakehouse.id, nextLakehouseId);
     assert.equal(fs.readFileSync(localFile, "utf8"), before);
+  `);
+});
+
+test("a host whose Lakehouse is gone is cleared with a warning", () => {
+  runConsumer(`
+    const connection = probeFixture(path =>
+      path === "/workspaces/" + workspaceId
+        ? { capacityId, displayName: "Workspace" }
+        : apiError(404)
+    );
+    await connection.validateHost(tenantId);
+    assert.equal(await connection.current(), undefined);
+    assert.match(warnings[0], /Lakehouse 'Old host' in workspace 'Workspace' no longer exists/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(localFile, "utf8")).unrelated, { keep: true });
+  `);
+});
+
+test("a host Fabric cannot check is kept", () => {
+  runConsumer(`
+    const connection = probeFixture(() => apiError(403));
+    await connection.validateHost(tenantId);
+    assert.equal((await connection.current()).lakehouseId, lakehouseId);
+    assert.equal(warnings.length, 0);
+  `);
+});
+
+test("a host on a moved workspace takes the new capacity", () => {
+  runConsumer(`
+    const connection = probeFixture(path => {
+      if (path === "/workspaces/" + workspaceId) return { capacityId: legacyCapacityId, displayName: "Renamed" };
+      if (path.includes("/lakehouses/")) return { displayName: "Old host" };
+      if (path === "/v1.0/myorg/capacities" || path === "/capacities") return { value: [] };
+      if (path === "/workspaces") return { value: [] };
+      throw new Error("Unexpected request: " + path);
+    });
+    await connection.validateHost(tenantId);
+    const profile = await connection.current();
+    assert.equal(profile.capacityId, legacyCapacityId);
+    assert.equal(profile.capacityName, undefined);
+    assert.equal(profile.workspaceName, "Workspace", "names are not synced");
+    assert.equal(profile.lakehouseId, lakehouseId);
+  `);
+});
+
+test("only a default Lakehouse that exists shows a link and offers no star", () => {
+  runConsumer(`
+    const node = (isDefault, attached = isDefault) => ({
+      kind: "lakehouse", notebook: notebookUri,
+      lakehouse: { id: lakehouseId, name: "Sales" }, attached, isDefault
+    });
+    const live = lakehouseTreeItem(node(true), undefined, false, false, true);
+    assert.equal(live.iconPath.id, "link");
+    assert.equal(live.contextValue, "fabricLakehouse attached default live");
+    const unknown = lakehouseTreeItem(node(true), undefined, false, false, undefined);
+    assert.equal(unknown.iconPath.id, "database");
+    assert.ok(!/live/.test(unknown.contextValue));
+    const missing = lakehouseTreeItem(node(true), undefined, true, false, false);
+    assert.equal(missing.iconPath.id, "database");
+    assert.equal(missing.description, "default");
+    assert.doesNotMatch(missing.tooltip, /no longer exists/);
+    const attached = lakehouseTreeItem(node(false, true), undefined, false, false, false);
+    assert.equal(attached.iconPath.id, "check");
+    assert.equal(attached.description, "attached");
+    assert.doesNotMatch(attached.tooltip, /no longer exists/);
+    const listed = lakehouseTreeItem(node(false, false), undefined, false, false, true);
+    assert.equal(listed.contextValue, "fabricLakehouse live");
+    assert.equal(listed.iconPath.id, "database");
+  `);
+});
+
+test("Lakehouse liveness: listed or found is live, 404 is missing, else unknown", () => {
+  runConsumer(`
+    const { LakehouseLiveness } = require(sourceRoot + "/vscode/lakehouseLiveness.js");
+    const gone = "99999999-9999-9999-9999-999999999999";
+    const flaky = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    const requests = [];
+    let release;
+    const held = new Promise(done => { release = done; });
+    const liveness = new LakehouseLiveness({ async request(options) {
+      requests.push(options.path);
+      if (options.path.endsWith(gone)) throw apiError(404);
+      if (options.path.endsWith(flaky)) throw apiError(500);
+      if (options.path.endsWith(nextLakehouseId)) { await held; return { body: {} }; }
+      return { body: {} };
+    } }, async () => tenantId);
+    const at = () => workspaceId;
+    liveness.check([{ id: lakehouseId }, { id: gone }, { id: flaky }, { id: "not-a-guid" }], at);
+    liveness.check([{ id: lakehouseId }], () => undefined);
+    await new Promise(done => setImmediate(done));
+    assert.equal(liveness.isLive(lakehouseId), true);
+    assert.equal(liveness.isLive(gone), false);
+    assert.equal(liveness.isLive(flaky), undefined);
+    assert.equal(requests.length, 3, "one GET each; no GET for a non-GUID");
+    liveness.markListed([gone]);
+    assert.equal(liveness.isLive(gone), true, "a listing wins");
+
+    liveness.check([{ id: nextLakehouseId }], at);
+    liveness.clear();
+    release();
+    await new Promise(done => setImmediate(done));
+    assert.equal(liveness.isLive(nextLakehouseId), undefined, "a stale answer is dropped");
+    liveness.dispose();
+  `);
+});
+
+test("checking a host leaves a host selected meanwhile alone", () => {
+  runConsumer(`
+    const otherHost = {
+      tenantId, capacityId, workspaceId, workspaceName: "Workspace",
+      lakehouseId: nextLakehouseId, lakehouseName: "New host"
+    };
+    const connection = probeFixture(path => {
+      if (path === "/workspaces/" + workspaceId) {
+        // The user picks another host while the check is in flight.
+        fs.writeFileSync(localFile, writeComputeProfile(fs.readFileSync(localFile, "utf8"), otherHost));
+        return { capacityId, displayName: "Workspace" };
+      }
+      return apiError(404);
+    });
+    await connection.validateHost(tenantId);
+    assert.equal((await connection.current()).lakehouseId, nextLakehouseId);
+    assert.equal(warnings.length, 0);
+  `);
+});
+
+test("a Lakehouse Fabric could not answer for is not asked about again until a recheck", () => {
+  runConsumer(`
+    const { LakehouseLiveness } = require(sourceRoot + "/vscode/lakehouseLiveness.js");
+    let requests = 0;
+    const liveness = new LakehouseLiveness({ async request() {
+      requests += 1;
+      throw apiError(500);
+    } }, async () => tenantId);
+    const at = () => workspaceId;
+    liveness.check([{ id: lakehouseId }], at);
+    await new Promise(done => setImmediate(done));
+    liveness.check([{ id: lakehouseId }], at);
+    await new Promise(done => setImmediate(done));
+    assert.equal(requests, 1);
+    liveness.clear();
+    liveness.check([{ id: lakehouseId }], at);
+    await new Promise(done => setImmediate(done));
+    assert.equal(requests, 2);
   `);
 });

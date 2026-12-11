@@ -72,7 +72,7 @@ test("Python module mode supports notebook-only Local and reports transitions", 
           workspaceId: "22222222-2222-4222-8222-222222222222",
           lakehouseId: "33333333-3333-4333-8333-333333333333",
         },
-        { hasSession: () => true, stopSession: async () => {} },
+        { hasSession: () => true },
         async () => {
           throw new Error("restart failed");
         },

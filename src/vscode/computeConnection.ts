@@ -14,6 +14,7 @@ import {
   hostOf,
   isValidCapacityLabel,
   readComputeProfile,
+  reconcileHost,
   writeComputeProfile,
 } from "../core/computeProfile";
 import { ComputeError, HostLakehouseNeededError } from "../core/errors";
@@ -25,6 +26,7 @@ import {
   isPlaceholderName,
   listUsableCapacities,
 } from "../core/fabricCatalog";
+import { probeLivyHost } from "../core/livyHost";
 import { LOCAL_OVERRIDE_FILE } from "../core/targetResolver";
 import type { IFabricApiClient } from "../core/types";
 
@@ -33,6 +35,7 @@ export class ComputeConnection implements vscode.Disposable {
   /** Why listing capacities failed in this window, if it did. */
   private listError: string | undefined;
   private pendingSave: Promise<void> = Promise.resolve();
+  private validating: Promise<void> | undefined;
   private readonly changed = new vscode.EventEmitter<
     ComputeProfile | undefined
   >();
@@ -129,7 +132,96 @@ export class ComputeConnection implements vscode.Disposable {
   }
 
   /**
-   * Replaces a saved `Capacity <id prefix>` name with the real one when a
+   * Checks the saved execution host against Fabric (two GETs). A host whose
+   * workspace or Lakehouse is gone (404) is cleared with a warning; the
+   * workspace's current capacity is saved; anything Fabric
+   * cannot answer (no access, expired sign-in, offline) keeps the host.
+   * Then fills the capacity's real name when one is visible.
+   */
+  validateHost(tenantId: string | undefined): Promise<void> {
+    // Sign-in restore and its change event both ask: check once.
+    this.validating ??= this.checkHost(tenantId).finally(() => {
+      this.validating = undefined;
+    });
+    return this.validating;
+  }
+
+  private async checkHost(tenantId: string | undefined): Promise<void> {
+    const root = this.workspaceRoot;
+    if (root === undefined || tenantId === undefined) {
+      return;
+    }
+    let saved: ComputeProfile | undefined;
+    try {
+      saved = await this.current();
+    } catch {
+      return; // an invalid file is reported by the status bar
+    }
+    const hosted = saved === undefined ? undefined : hostOf(saved);
+    if (
+      hosted === undefined ||
+      hosted.tenantId.toLowerCase() !== tenantId.toLowerCase()
+    ) {
+      return;
+    }
+    const check = await probeLivyHost(this.api, {
+      tenantId: hosted.tenantId,
+      workspaceId: hosted.workspaceId,
+      lakehouseId: hosted.lakehouseId,
+    });
+    const decision = reconcileHost(hosted, check);
+    let cleared = false;
+    if (decision.action !== "keep") {
+      try {
+        await this.save(root, (current) => {
+          // Only the host that was checked; a newer selection is left alone.
+          const now = current === undefined ? undefined : hostOf(current);
+          if (
+            now === undefined ||
+            now.workspaceId !== hosted.workspaceId ||
+            now.lakehouseId !== hosted.lakehouseId ||
+            now.tenantId !== hosted.tenantId
+          ) {
+            return current;
+          }
+          if (decision.action === "clear") {
+            cleared = true;
+            return undefined;
+          }
+          // Reconciled against what was saved now (it may differ in fields
+          // the check does not touch, e.g. a capacity name just refreshed).
+          const fresh = reconcileHost(now, check);
+          return fresh.action === "update" ? fresh.profile : current;
+        });
+      } catch {
+        return; // an unwritable or invalid local.json is reported elsewhere
+      }
+    }
+    if (cleared) {
+      const what =
+        check.workspace === "missing"
+          ? `workspace '${hosted.workspaceName ?? hosted.workspaceId}'`
+          : `Lakehouse '${hosted.lakehouseName ?? hosted.lakehouseId}' in workspace '${hosted.workspaceName ?? hosted.workspaceId}'`;
+      const select = "Select Execution Host";
+      void vscode.window
+        .showWarningMessage(
+          `The execution host was removed: its ${what} no longer exists in Fabric. Select another execution host to run code without its own Lakehouse.`,
+          select,
+        )
+        .then((answer) => {
+          if (answer === select) {
+            void vscode.commands.executeCommand(
+              "fabric-connect.connectCompute",
+            );
+          }
+        });
+      return;
+    }
+    await this.refreshCapacityName(tenantId);
+  }
+
+  /**
+   * Replaces a saved placeholder (the capacity ID) name with the real one when a
    * capacity listing now has it (e.g. via Power BI). Quiet: does nothing
    * when the user named the capacity, when nothing better is found, or on
    * any error (the reason is kept for the Configuration tooltip).
@@ -202,11 +294,12 @@ export class ComputeConnection implements vscode.Disposable {
    */
   nameHiddenReason(profile: ComputeProfile): string | undefined {
     if (
-      profile.capacityName === undefined ||
-      !isPlaceholderName({
-        id: profile.capacityId,
-        displayName: profile.capacityName,
-      })
+      profile.capacityLabel !== undefined ||
+      (profile.capacityName !== undefined &&
+        !isPlaceholderName({
+          id: profile.capacityId,
+          displayName: profile.capacityName,
+        }))
     ) {
       return undefined;
     }
@@ -217,7 +310,7 @@ export class ComputeConnection implements vscode.Disposable {
 
   /**
    * Gives the execution host capacity a name of your choosing, saved in the
-   * gitignored local.json and shown instead of `Capacity <id prefix>`.
+   * gitignored local.json and shown instead of the capacity ID.
    * An empty name removes it.
    */
   async nameCapacity(): Promise<void> {
@@ -232,7 +325,7 @@ export class ComputeConnection implements vscode.Disposable {
     const value = await vscode.window.showInputBox({
       title: "Name this capacity",
       prompt:
-        "Shown instead of the capacity's ID prefix (saved in your gitignored .fabric/local.json). Leave empty to remove.",
+        "Shown instead of the capacity ID (saved in your gitignored .fabric/local.json). Leave empty to remove.",
       value: profile.capacityLabel ?? "",
       ignoreFocusOut: true,
       validateInput: (text) =>

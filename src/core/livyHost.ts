@@ -21,7 +21,7 @@
  * running on compute is refused: that is the wrong-client failure mode.
  */
 
-import { type ComputeProfile, hostOf } from "./computeProfile";
+import { type ComputeProfile, type HostCheck, hostOf } from "./computeProfile";
 import {
   ComputeError,
   DefaultLakehouseUnboundError,
@@ -197,12 +197,7 @@ export function computeHost(
 }
 
 /** What two reads found about a Livy host's workspace and Lakehouse. */
-export interface HostProbe {
-  readonly workspace: "found" | "missing" | "forbidden" | "unknown";
-  /** The workspace's capacity, when the workspace was found. */
-  readonly capacityId?: string;
-  readonly lakehouse: "found" | "missing" | "unknown";
-}
+export type HostProbe = HostCheck;
 
 /**
  * Reads the host's workspace and Lakehouse (two GETs), to explain a failed
@@ -291,7 +286,8 @@ export function diagnoseLivyHost(
   return undefined;
 }
 
-const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const GUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NIL_GUID = /^0{8}-0{4}-0{4}-0{4}-0{12}$/;
 
 /** Last guard: never send a placeholder or malformed ID to Livy. */

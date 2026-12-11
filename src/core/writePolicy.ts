@@ -53,6 +53,30 @@ export const WRITE_ALLOWLIST: readonly WriteRule[] = [
   },
   {
     method: "POST",
+    pattern: new RegExp(`^${LIVY}/highConcurrencySessions$`),
+    purpose: "acquire a high-concurrency Livy REPL",
+  },
+  {
+    method: "DELETE",
+    pattern: new RegExp(`^${LIVY}/highConcurrencySessions/${ID}$`),
+    purpose: "release a high-concurrency Livy REPL",
+  },
+  {
+    method: "POST",
+    pattern: new RegExp(
+      `^${LIVY}/highConcurrencySessions/${ID}/repls/${ID}/statements$`,
+    ),
+    purpose: "run a statement in a high-concurrency Livy REPL",
+  },
+  {
+    method: "POST",
+    pattern: new RegExp(
+      `^${LIVY}/highConcurrencySessions/${ID}/repls/${ID}/statements/${ID}/cancel$`,
+    ),
+    purpose: "cancel a statement in a high-concurrency Livy REPL",
+  },
+  {
+    method: "POST",
     pattern: new RegExp(`^${LIVY}/batches$`),
     purpose: "submit a Livy batch (a Spark job from local files)",
   },

@@ -6,8 +6,10 @@ import {
   hostOf,
   withoutHost,
   readComputeProfile,
+  reconcileHost,
   writeComputeProfile,
   type ComputeProfile,
+  type HostedCompute,
 } from "../src/core/computeProfile";
 import {
   ComputeError,
@@ -346,7 +348,7 @@ test("capacities behind workspaces show even when they cannot be listed", () => 
     listed[0],
     {
       id: OTHER_CAP,
-      displayName: "Capacity bbbbbbbb",
+      displayName: OTHER_CAP,
       sku: "",
       region: "",
       state: "Unknown",
@@ -354,7 +356,7 @@ test("capacities behind workspaces show even when they cannot be listed", () => 
   ]);
   assert.equal(
     describeWorkspaceCapacity(ws("b", OTHER_CAP), capacities),
-    "Capacity bbbbbbbb",
+    OTHER_CAP,
     "an unknown state is not shown as if the capacity were paused",
   );
 });
@@ -455,6 +457,15 @@ test("merging capacities keeps the first real name and fills gaps", () => {
     "First",
     "an earlier real name is not replaced",
   );
+  // The full ID shown for an unlisted capacity is a placeholder too.
+  assert.equal(
+    mergeCapacities([{ ...placeholder, displayName: CAP }], [named])[0]
+      .displayName,
+    "Prod",
+  );
+  assert.equal(isPlaceholderName({ id: CAP, displayName: CAP }), true);
+  assert.equal(isPlaceholderName(placeholder), true, "legacy saved form");
+  assert.equal(isPlaceholderName(named), false);
 });
 
 test("catalog failures are wrapped with operation and next step", async () => {
@@ -862,5 +873,130 @@ test("the execution host to stop is the one plain files run on, Environment incl
   assert.equal(
     computeHost({ tenantId: compute.tenantId, capacityId: compute.capacityId }),
     undefined,
+  );
+});
+
+test("a saved host is cleared only when Fabric says it is gone", () => {
+  const host: HostedCompute = {
+    tenantId: TENANT,
+    capacityId: CAP,
+    capacityName: "Prod",
+    sku: "F8",
+    capacityLabel: "mine",
+    workspaceId: WS,
+    workspaceName: "Sandbox",
+    lakehouseId: LH,
+    lakehouseName: "scratch",
+  };
+  const found = {
+    workspace: "found" as const,
+    lakehouse: "found" as const,
+    capacityId: CAP,
+  };
+  assert.deepEqual(reconcileHost(host, found), { action: "keep" });
+  assert.deepEqual(
+    reconcileHost(host, { workspace: "missing", lakehouse: "unknown" }),
+    { action: "clear" },
+  );
+  assert.deepEqual(reconcileHost(host, { ...found, lakehouse: "missing" }), {
+    action: "clear",
+  });
+  assert.deepEqual(
+    reconcileHost(host, { ...found, lakehouse: "unknown" }),
+    { action: "keep" },
+    "an unconfirmed Lakehouse keeps the host",
+  );
+  for (const workspace of ["forbidden", "unknown"] as const) {
+    assert.deepEqual(
+      reconcileHost(host, { workspace, lakehouse: "unknown" }),
+      { action: "keep" },
+      workspace,
+    );
+  }
+});
+
+test("a saved host takes its workspace's current capacity", () => {
+  const host: HostedCompute = {
+    tenantId: TENANT,
+    capacityId: CAP,
+    capacityName: "Prod",
+    sku: "F8",
+    capacityLabel: "mine",
+    workspaceId: WS,
+    workspaceName: "Old",
+    lakehouseId: LH,
+    lakehouseName: "old",
+  };
+  assert.deepEqual(
+    reconcileHost(host, {
+      workspace: "found",
+      lakehouse: "found",
+      capacityId: CAP.toUpperCase(),
+    }),
+    { action: "keep" },
+  );
+  const moved = reconcileHost(host, {
+    workspace: "found",
+    lakehouse: "found",
+    capacityId: OTHER_CAP,
+  });
+  assert.equal(moved.action, "update");
+  const profile = moved.action === "update" ? moved.profile : undefined;
+  assert.equal(profile?.capacityId, OTHER_CAP);
+  assert.equal(profile?.capacityName, undefined);
+  assert.equal(profile?.sku, undefined);
+  assert.equal(profile?.capacityLabel, undefined);
+});
+
+test("an unnamed capacity is shown as its full ID, never as an ID prefix", () => {
+  const base = { tenantId: TENANT, capacityId: CAP };
+  assert.equal(capacityDisplayName(base), CAP);
+  assert.equal(
+    capacityDisplayName({
+      ...base,
+      capacityName: `Capacity ${CAP.slice(0, 8)}`,
+    }),
+    CAP,
+    "the form earlier versions saved",
+  );
+  assert.equal(capacityDisplayName({ ...base, capacityName: "Prod" }), "Prod");
+  assert.equal(
+    capacityDisplayName({
+      ...base,
+      capacityName: "Prod",
+      capacityLabel: "mine",
+    }),
+    "mine",
+  );
+  assert.equal(describeCompute(base), "capacity", "no ID in the status bar");
+  for (const hidden of [`Capacity ${CAP.slice(0, 8)}`, CAP.toUpperCase()]) {
+    assert.equal(
+      describeCompute({ ...base, capacityName: hidden }),
+      "capacity",
+    );
+    assert.equal(
+      describeCompute({ ...base, capacityLabel: hidden }),
+      "capacity",
+    );
+  }
+  assert.equal(describeCompute({ ...base, sku: "F8" }), "F8");
+  assert.equal(
+    describeCompute({ ...base, capacityLabel: CAP, capacityName: "Prod" }),
+    "Prod",
+    "an ID-like label falls back to the real name",
+  );
+  assert.equal(
+    describeCompute({
+      ...base,
+      workspaceId: WS,
+      workspaceName: "Sandbox",
+      lakehouseId: LH,
+      lakehouseName: "scratch",
+    }),
+    "Sandbox / scratch · capacity",
+  );
+  assert.equal(
+    describeCompute({ ...base, capacityName: "Prod", sku: "F8" }),
+    "Prod F8",
   );
 });

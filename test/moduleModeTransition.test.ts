@@ -19,10 +19,6 @@ function sessionTracker(tracked: boolean) {
         calls.push("check");
         return tracked;
       },
-      async stopSession(candidate: LivyTarget) {
-        assert.equal(candidate, target);
-        calls.push("stop");
-      },
     },
   };
 }
@@ -41,7 +37,7 @@ test("Local to Remote restarts exactly the tracked target", async () => {
   );
 
   assert.equal(didRestart, true);
-  assert.deepEqual(tracker.calls, ["check", "stop"]);
+  assert.deepEqual(tracker.calls, ["check"]);
   assert.deepEqual(restarted, [target]);
 });
 
@@ -65,7 +61,7 @@ test("switching into or out of Wheel restarts, as does selecting another wheel",
       true,
     );
     assert.equal(restarted, 1);
-    assert.deepEqual(tracker.calls, ["check", "stop"]);
+    assert.deepEqual(tracker.calls, ["check"]);
   }
 });
 
@@ -129,5 +125,5 @@ test("restart errors propagate", async () => {
     ),
     /session start failed/,
   );
-  assert.deepEqual(tracker.calls, ["check", "stop"]);
+  assert.deepEqual(tracker.calls, ["check"]);
 });

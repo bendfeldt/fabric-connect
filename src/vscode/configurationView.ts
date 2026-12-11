@@ -9,6 +9,8 @@
  * - Python modules: whether `import` uses your working tree (Local) or the
  *   Fabric environment's installed packages (Remote); change it. Same
  *   state and text as the status bar item (`ModuleStager`).
+ * - Session mode: Isolated (a Livy session per notebook) or High
+ *   concurrency (one shared Spark session, a REPL per notebook); change it.
  *
  * The rows only show state kept by `SignInManager` and `ComputeConnection`
  * (both in the gitignored `.fabric/local.json`); every action runs their
@@ -21,6 +23,7 @@ import {
   capacityDisplayName,
   hostOf,
 } from "../core/computeProfile";
+import type { SessionMode } from "../core/livySessionManager";
 import type { ModulesDescription } from "../core/moduleStaging";
 import type { SignInManager } from "./signIn";
 
@@ -29,6 +32,7 @@ type Node =
   | { kind: "tenant" }
   | { kind: "compute"; profile: ComputeProfile | undefined; error?: string }
   | { kind: "modules"; description: ModulesDescription }
+  | { kind: "sessionMode"; mode: SessionMode }
   | {
       kind: "variableLibrary";
       library: { name: string; variableCount: number } | undefined;
@@ -60,6 +64,7 @@ export class ConfigurationView
     private readonly variableLibrary: () =>
       | { name: string; variableCount: number }
       | undefined,
+    private readonly sessionMode: () => SessionMode,
   ) {}
 
   dispose(): void {
@@ -140,6 +145,21 @@ export class ConfigurationView
         };
         return item;
       }
+      case "sessionMode": {
+        const shared = node.mode === "highConcurrency";
+        const item = new vscode.TreeItem("Session mode", none);
+        item.description = shared ? "High concurrency" : "Isolated";
+        item.tooltip = shared
+          ? "Notebooks and files share one Spark session per host Lakehouse; each notebook runs in its own REPL."
+          : "Each notebook runs in its own Livy session; files share one.";
+        item.iconPath = new vscode.ThemeIcon(shared ? "layers" : "vm");
+        item.contextValue = "fabricConfigSessionMode";
+        item.command = {
+          title: "Session Mode",
+          command: "fabric-connect.sessionMode",
+        };
+        return item;
+      }
       case "variableLibrary": {
         const item = new vscode.TreeItem("Variable library", none);
         item.description = node.library
@@ -167,7 +187,8 @@ export class ConfigurationView
   /** Why a capacity shows the name it does, when that needs saying. */
   private capacityTooltip(p: ComputeProfile): string | undefined {
     if (p.capacityLabel !== undefined) {
-      return `Your name for this capacity (listed as '${p.capacityName ?? p.capacityId}'). Rename it with the pencil.`;
+      const { capacityLabel: _label, ...listed } = p;
+      return `Your name for this capacity (listed as '${capacityDisplayName(listed)}'). Rename it with the pencil.`;
     }
     const hidden = this.nameHiddenReason(p);
     return hidden === undefined
@@ -196,6 +217,7 @@ export class ConfigurationView
         { kind: "tenant" },
         compute,
         { kind: "modules", description: await this.modules() },
+        { kind: "sessionMode", mode: this.sessionMode() },
         { kind: "variableLibrary", library: this.variableLibrary() },
       ];
     }
@@ -228,9 +250,7 @@ export class ConfigurationView
     details.push({
       kind: "detail",
       label: "Capacity",
-      value: [capacityDisplayName(p) ?? unnamed, p.sku]
-        .filter(Boolean)
-        .join(" · "),
+      value: [capacityDisplayName(p), p.sku].filter(Boolean).join(" · "),
       icon: "server",
       contextValue: "fabricConfigCapacity",
       tooltip: this.capacityTooltip(p),

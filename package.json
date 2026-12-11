@@ -170,7 +170,7 @@
         "command": "fabric-connect.lakehouses.setDefault",
         "title": "Set as Default Lakehouse",
         "category": "Fabric",
-        "icon": "$(star-empty)"
+        "icon": "$(link)"
       },
       {
         "command": "fabric-connect.lakehouses.detach",
@@ -199,6 +199,11 @@
       {
         "command": "fabric-connect.pythonModules",
         "title": "Fabric: Python Modules (Local, Wheel, or Remote)",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "fabric-connect.sessionMode",
+        "title": "Fabric: Session Mode (Isolated or High Concurrency)",
         "icon": "$(edit)"
       },
       {
@@ -365,6 +370,20 @@
           "default": "",
           "scope": "resource",
           "description": "Workspace-relative selected .whl; direct sibling wheels form a Livy-transferred offline wheelhouse. Pure-Python only; wheel bytes are never written to OneLake."
+        },
+        "fabric-connect.sessionMode": {
+          "type": "string",
+          "enum": [
+            "isolated",
+            "highConcurrency"
+          ],
+          "enumDescriptions": [
+            "Each notebook runs in its own Livy session; plain files share one.",
+            "Notebooks and plain files share one Spark session per host Lakehouse and Environment through Fabric high-concurrency Livy sessions. Each notebook keeps its own REPL (variables are not shared), while Spark resources and session-wide settings are."
+          ],
+          "default": "isolated",
+          "scope": "window",
+          "description": "How Livy sessions are shared between runs. Change it with 'Fabric: Session Mode' or the Configuration view."
         }
       }
     },
@@ -613,12 +632,12 @@
         },
         {
           "command": "fabric-connect.lakehouses.attach",
-          "when": "view == fabricConnect.lakehouses && viewItem == fabricLakehouse",
+          "when": "view == fabricConnect.lakehouses && viewItem =~ /^fabricLakehouse( live)?$/",
           "group": "inline@1"
         },
         {
           "command": "fabric-connect.lakehouses.setDefault",
-          "when": "view == fabricConnect.lakehouses && viewItem =~ /^fabricLakehouse\\b/ && viewItem !~ /\\bdefault\\b/",
+          "when": "view == fabricConnect.lakehouses && viewItem =~ /^fabricLakehouse\\b.*\\blive\\b/ && viewItem !~ /\\bdefault\\b/",
           "group": "inline@2"
         },
         {
@@ -628,12 +647,12 @@
         },
         {
           "command": "fabric-connect.lakehouses.attach",
-          "when": "view == fabricConnect.lakehouses && viewItem == fabricLakehouse",
+          "when": "view == fabricConnect.lakehouses && viewItem =~ /^fabricLakehouse( live)?$/",
           "group": "0_attach@1"
         },
         {
           "command": "fabric-connect.lakehouses.setDefault",
-          "when": "view == fabricConnect.lakehouses && viewItem =~ /^fabricLakehouse\\b/ && viewItem !~ /\\bdefault\\b/",
+          "when": "view == fabricConnect.lakehouses && viewItem =~ /^fabricLakehouse\\b.*\\blive\\b/ && viewItem !~ /\\bdefault\\b/",
           "group": "0_attach@2"
         },
         {
@@ -644,6 +663,11 @@
         {
           "command": "fabric-connect.pythonModules",
           "when": "view == fabricConnect.configuration && viewItem == fabricConfigModules",
+          "group": "inline"
+        },
+        {
+          "command": "fabric-connect.sessionMode",
+          "when": "view == fabricConnect.configuration && viewItem == fabricConfigSessionMode",
           "group": "inline"
         },
         {

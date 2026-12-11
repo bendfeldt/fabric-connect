@@ -46,7 +46,7 @@ Skills are files at `.Codex/skills/<name>/SKILL.md`. Each has YAML frontmatter w
 | Bootstrapping into an existing multi-session project | `progress-reading-protocol`                                                          |
 | Entering an implementation sprint                    | `sprint-contract`                                                                    |
 | Calibrating a reviewer / evaluator                   | `evaluator-calibration`                                                              |
-| New Codex/Sonnet/Opus model landed                  | `harness-stripping`                                                                  |
+| New Codex/Sonnet/Opus model landed                   | `harness-stripping`                                                                  |
 
 Full list: `ls .Codex/skills/`.
 

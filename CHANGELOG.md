@@ -6,6 +6,27 @@ workflow; each GitHub Release carries the matching `.vsix`.
 
 ## Unreleased
 
+- **Execution host is checked against Fabric** — after sign-in and on a
+  tenant change, a saved host whose workspace or Lakehouse no longer exists
+  is removed with a warning offering **Select Execution Host**, and the
+  capacity follows the workspace's current one.
+  The host is kept when Fabric cannot answer.
+- **Capacity shown as its full ID when unnamed** — instead of
+  `Capacity <id prefix>`, matching the ID in the Fabric capacity settings
+  (Configuration view; the status bar shows no ID).
+- **Link icon for live default Lakehouses** — the default Lakehouse shows a
+  link icon (not a star) only once Fabric confirms it exists; **Set as
+  Default** uses a link icon and is
+  offered only on Lakehouses known to exist.
+
+- **High-concurrency session mode** — the new `fabric-connect.sessionMode`
+  setting (**Fabric: Session Mode**, or the Configuration view) can share one
+  Spark session between notebooks and plain files through Fabric's
+  high-concurrency Livy API: each notebook keeps its own REPL, packed into
+  one Livy session per host Lakehouse and Environment. Isolated remains the
+  default and is unchanged. The write allowlist gains the four
+  high-concurrency REPL routes. Restart now replaces a session in place.
+
 ## 1.5.0 — 2026-11-20
 
 - **Notebook-only repos can use Local mode** — when no Python package source root exists, module staging is skipped while local `%run` references continue to expand from Fabric source notebooks.

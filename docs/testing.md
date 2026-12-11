@@ -348,7 +348,7 @@ versions ask you to type a tenant GUID instead.
       changing, as the portal writes it.
 - [ ] With no execution host selected, click a notebook in **Repo**. **Expect:**
       the **Lakehouses** view title names it; _Attached to this notebook_
-      lists its Lakehouses (default starred); each workspace on the
+      lists its Lakehouses (default with a link icon once Fabric confirms it exists); each workspace on the
       accessible workspace is a group; host selection is not required.
       **Expect:** browsing and binding remain available.
 - [ ] Lakehouses → expand `fc_validation` → **Tables**. **Expect:** its
@@ -364,7 +364,7 @@ versions ask you to type a tenant GUID instead.
       shows `known_lakehouses`, `default_lakehouse`,
       `default_lakehouse_name` and `default_lakehouse_workspace_id` only.
 - [ ] Attach a second Lakehouse (from another workspace on the capacity),
-      then **star** it. **Expect:** it becomes the default with its own
+      then **Set as Default** (link button) on it. **Expect:** it becomes the default with its own
       workspace ID; the first stays attached. Run `%%sql SELECT 1` and an
       unqualified table name. **Expect:** they resolve against the new
       default.
@@ -532,7 +532,8 @@ For each item you have:
       **Expect:** items grouped by type.
 - [ ] Configuration → Execution host → Capacity. **Expect:** the capacity's real
       name. _(As a workspace member without capacity rights)_ if it reads
-      `Capacity <id prefix>`, the tooltip says why; the pencil (**Name
+      the full capacity ID (matching the Fabric capacity settings), the
+      tooltip says why; the pencil (**Name
       This Capacity…**) sets a name that shows in Configuration and the
       status bar, and `.fabric/local.json` gains `"capacityLabel"`.
 - [ ] Explorer side bar → Fabric → Capacities. **Expect:** browsing remains

@@ -3,7 +3,8 @@
  * way the Fabric portal does. The target notebook is the active Fabric
  * notebook editor, or the notebook last selected in the Repo view.
  *
- * - Attached: the notebook's Lakehouses, the default first (starred).
+ * - Attached: the notebook's Lakehouses, the default first (a link icon
+ *   once it is known to exist in Fabric).
  * - One group per accessible workspace, each listing its
  *   Lakehouses with Attach / Set as Default / Detach. Signed out → a
  *   prompt to sign in instead of a list.
@@ -41,6 +42,7 @@ import type { LakehouseBinding } from "../core/lakehouseBindings";
 import type { LakehouseBindingStore } from "./lakehouseBindingStore";
 import { isFabricNotebook } from "./notebookSerializer";
 import { activeFabricNotebookUri } from "./activeNotebook";
+import type { LakehouseLiveness } from "./lakehouseLiveness";
 import { isNotebookSourcePath } from "./notebookCellLens";
 import { type OneLakeClient, browsableLakehouse } from "../core/oneLakeClient";
 import {
@@ -110,9 +112,14 @@ export class LakehousesView
     private readonly sources?: AttachmentSources,
     /** Lists a Lakehouse's Tables and Files when a row is expanded. */
     private readonly oneLake?: OneLakeClient,
+    /** Whether Lakehouses exist in Fabric; drives the link icon. */
+    private readonly liveness?: LakehouseLiveness,
   ) {
     this.disposables.push(
       this.targetChanged,
+      ...(liveness === undefined
+        ? []
+        : [liveness.onDidChange(() => this.changed.fire(this.attachedGroup))]),
       vscode.window.onDidChangeActiveNotebookEditor((editor) => {
         if (editor !== undefined && isFabricNotebook(editor.notebook)) {
           this.setTarget(editor.notebook.uri);
@@ -156,6 +163,12 @@ export class LakehousesView
 
   refresh(): void {
     this.changed.fire(undefined);
+  }
+
+  /** Refreshes and checks again which Lakehouses exist (the refresh button). */
+  recheck(): void {
+    this.liveness?.clear();
+    this.refresh();
   }
 
   /** The notebook the view edits. */
@@ -225,6 +238,7 @@ export class LakehousesView
           this.nameOf(node.lakehouse.id),
           false,
           this.browsable(node) !== undefined,
+          this.liveness?.isLive(node.lakehouse.id),
         );
       case "onelake":
         return oneLakeTreeItem(node);
@@ -303,7 +317,16 @@ export class LakehousesView
       return [];
     }
     if (node.kind === "attachedGroup") {
-      return attachedNodes(notebook, node.attachments);
+      const nodes = attachedNodes(notebook, node.attachments);
+      this.liveness?.check(
+        nodes.flatMap((row) =>
+          row.kind === "lakehouse" ? [row.lakehouse] : [],
+        ),
+        (lakehouse) =>
+          lakehouse.workspaceId ??
+          this.known.get(lakehouse.id.toLowerCase())?.workspaceId,
+      );
+      return nodes;
     }
     if (node.kind === "lakehouse") {
       const item = this.browsable(node);
@@ -580,6 +603,7 @@ export class LakehousesView
       learned ||= attached.has(id) && !this.known.has(id);
       this.known.set(id, { name: lh.displayName, workspaceId });
     }
+    this.liveness?.markListed(lakehouses.map((lh) => lh.id));
     if (learned) {
       // Attached rows whose workspace the metadata does not name become
       // browsable now: refresh just that group, not the expanded workspace.
@@ -640,9 +664,10 @@ export function attachedNodes(
 }
 
 /**
- * A Lakehouse row: starred when default, checked when attached. Read-only
- * rows (Repo) show the state without actions; changes happen in the
- * Lakehouses view.
+ * A Lakehouse row: a default known to exist in Fabric shows a link;
+ * attached rows are checked. Only rows known to exist offer Set as
+ * Default. Read-only rows (Repo) show the state without actions; changes
+ * happen in the Lakehouses view.
  */
 export function lakehouseTreeItem(
   node: LakehouseNode,
@@ -650,6 +675,8 @@ export function lakehouseTreeItem(
   readOnly = false,
   /** Expands into its OneLake Tables and Files (Lakehouses view only). */
   expandable = false,
+  /** True when it is known to exist in Fabric. */
+  live?: boolean,
 ): vscode.TreeItem {
   const name =
     node.lakehouse.name ??
@@ -666,11 +693,12 @@ export function lakehouseTreeItem(
     : node.attached
       ? "attached"
       : undefined;
-  item.iconPath = node.isDefault
-    ? new vscode.ThemeIcon("star-full", new vscode.ThemeColor("charts.yellow"))
-    : node.attached
-      ? new vscode.ThemeIcon("check")
-      : new vscode.ThemeIcon("database");
+  item.iconPath =
+    node.isDefault && live === true
+      ? new vscode.ThemeIcon("link")
+      : node.attached && !node.isDefault
+        ? new vscode.ThemeIcon("check")
+        : new vscode.ThemeIcon("database");
   item.tooltip = node.isDefault
     ? `Default Lakehouse of ${notebookName(node.notebook)}: Spark SQL and relative paths resolve against it.`
     : node.attached
@@ -685,6 +713,7 @@ export function lakehouseTreeItem(
     "fabricLakehouse",
     node.attached ? "attached" : "",
     node.isDefault ? "default" : "",
+    live === true ? "live" : "",
   ]
     .filter(Boolean)
     .join(" ");
