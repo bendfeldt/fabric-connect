@@ -211,15 +211,8 @@ export async function probeLivyHost(
     error instanceof FabricApiError ? error.status : undefined;
   let workspace: HostProbe["workspace"] = "unknown";
   let capacityId: string | undefined;
-  let workspaceName: string | undefined;
-  let lakehouseName: string | undefined;
-  const text = (value: unknown) =>
-    typeof value === "string" && value.trim().length > 0 ? value : undefined;
   try {
-    const response = await api.request<{
-      capacityId?: unknown;
-      displayName?: unknown;
-    }>({
+    const response = await api.request<{ capacityId?: unknown }>({
       method: "GET",
       path: `/workspaces/${target.workspaceId}`,
       tenantId: target.tenantId,
@@ -228,7 +221,6 @@ export async function probeLivyHost(
     if (typeof response.body?.capacityId === "string") {
       capacityId = response.body.capacityId;
     }
-    workspaceName = text(response.body?.displayName);
   } catch (error) {
     const code = status(error);
     workspace =
@@ -241,13 +233,12 @@ export async function probeLivyHost(
   let lakehouse: HostProbe["lakehouse"] = "unknown";
   if (workspace === "found") {
     try {
-      const response = await api.request<{ displayName?: unknown }>({
+      await api.request({
         method: "GET",
         path: `/workspaces/${target.workspaceId}/lakehouses/${target.lakehouseId}`,
         tenantId: target.tenantId,
       });
       lakehouse = "found";
-      lakehouseName = text(response.body?.displayName);
     } catch (error) {
       lakehouse = status(error) === 404 ? "missing" : "unknown";
     }
@@ -256,8 +247,6 @@ export async function probeLivyHost(
     workspace,
     lakehouse,
     ...(capacityId === undefined ? {} : { capacityId }),
-    ...(workspaceName === undefined ? {} : { workspaceName }),
-    ...(lakehouseName === undefined ? {} : { lakehouseName }),
   };
 }
 
@@ -297,7 +286,8 @@ export function diagnoseLivyHost(
   return undefined;
 }
 
-const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const GUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NIL_GUID = /^0{8}-0{4}-0{4}-0{4}-0{12}$/;
 
 /** Last guard: never send a placeholder or malformed ID to Livy. */

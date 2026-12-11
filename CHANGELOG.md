@@ -8,14 +8,15 @@ workflow; each GitHub Release carries the matching `.vsix`.
 
 - **Execution host is checked against Fabric** — after sign-in and on a
   tenant change, a saved host whose workspace or Lakehouse no longer exists
-  is removed with a warning offering **Select Execution Host**; current
-  names are saved, and the capacity follows the workspace's current one.
+  is removed with a warning offering **Select Execution Host**, and the
+  capacity follows the workspace's current one.
   The host is kept when Fabric cannot answer.
 - **Capacity shown as its full ID when unnamed** — instead of
-  `Capacity <id prefix>`, matching the ID in the Fabric capacity settings.
+  `Capacity <id prefix>`, matching the ID in the Fabric capacity settings
+  (Configuration view; the status bar shows no ID).
 - **Link icon for live default Lakehouses** — the default Lakehouse shows a
-  link icon (not a star) only once Fabric confirms it exists, and a warning
-  when Fabric reports it gone; **Set as Default** uses a link icon and is
+  link icon (not a star) only once Fabric confirms it exists; **Set as
+  Default** uses a link icon and is
   offered only on Lakehouses known to exist.
 
 - **High-concurrency session mode** — the new `fabric-connect.sessionMode`

@@ -7,10 +7,9 @@
 
 import * as vscode from "vscode";
 import { FabricApiError } from "../core/errors";
+import { GUID } from "../core/livyHost";
 import type { LakehouseAttachment } from "../core/notebookCodec";
 import type { IFabricApiClient } from "../core/types";
-
-const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export class LakehouseLiveness implements vscode.Disposable {
   /** Lakehouse ID (lower case) → whether it exists. */

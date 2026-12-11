@@ -449,7 +449,7 @@ test("a host Fabric cannot check is kept", () => {
   `);
 });
 
-test("a host on a moved workspace takes the new capacity and names", () => {
+test("a host on a moved workspace takes the new capacity", () => {
   runConsumer(`
     const connection = probeFixture(path => {
       if (path === "/workspaces/" + workspaceId) return { capacityId: legacyCapacityId, displayName: "Renamed" };
@@ -462,7 +462,7 @@ test("a host on a moved workspace takes the new capacity and names", () => {
     const profile = await connection.current();
     assert.equal(profile.capacityId, legacyCapacityId);
     assert.equal(profile.capacityName, undefined);
-    assert.equal(profile.workspaceName, "Renamed");
+    assert.equal(profile.workspaceName, "Workspace", "names are not synced");
     assert.equal(profile.lakehouseId, lakehouseId);
   `);
 });
@@ -480,8 +480,13 @@ test("only a default Lakehouse that exists shows a link and offers no star", () 
     assert.equal(unknown.iconPath.id, "database");
     assert.ok(!/live/.test(unknown.contextValue));
     const missing = lakehouseTreeItem(node(true), undefined, true, false, false);
-    assert.equal(missing.iconPath.id, "warning");
-    assert.equal(missing.description, "default · not found in Fabric");
+    assert.equal(missing.iconPath.id, "database");
+    assert.equal(missing.description, "default");
+    assert.doesNotMatch(missing.tooltip, /no longer exists/);
+    const attached = lakehouseTreeItem(node(false, true), undefined, false, false, false);
+    assert.equal(attached.iconPath.id, "check");
+    assert.equal(attached.description, "attached");
+    assert.doesNotMatch(attached.tooltip, /no longer exists/);
     const listed = lakehouseTreeItem(node(false, false), undefined, false, false, true);
     assert.equal(listed.contextValue, "fabricLakehouse live");
     assert.equal(listed.iconPath.id, "database");

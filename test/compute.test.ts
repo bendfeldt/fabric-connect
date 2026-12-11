@@ -772,18 +772,6 @@ test("probing a host reads the workspace's capacity and the Lakehouse", async ()
     lakehouse: "found",
     capacityId: CAP,
   });
-  const named = fakeApi((options) =>
-    options.path === `/workspaces/${WS}`
-      ? { status: 200, body: { capacityId: CAP, displayName: "Sandbox" } }
-      : { status: 200, body: { displayName: "scratch" } },
-  );
-  assert.deepEqual(await probeLivyHost(named, HOST_TARGET), {
-    workspace: "found",
-    lakehouse: "found",
-    capacityId: CAP,
-    workspaceName: "Sandbox",
-    lakehouseName: "scratch",
-  });
   assert.deepEqual(
     api.calls.map((c) => c.path),
     [`/workspaces/${WS}`, `/workspaces/${WS}/lakehouses/${LH}`],
@@ -904,8 +892,6 @@ test("a saved host is cleared only when Fabric says it is gone", () => {
     workspace: "found" as const,
     lakehouse: "found" as const,
     capacityId: CAP,
-    workspaceName: "Sandbox",
-    lakehouseName: "scratch",
   };
   assert.deepEqual(reconcileHost(host, found), { action: "keep" });
   assert.deepEqual(
@@ -915,6 +901,11 @@ test("a saved host is cleared only when Fabric says it is gone", () => {
   assert.deepEqual(reconcileHost(host, { ...found, lakehouse: "missing" }), {
     action: "clear",
   });
+  assert.deepEqual(
+    reconcileHost(host, { ...found, lakehouse: "unknown" }),
+    { action: "keep" },
+    "an unconfirmed Lakehouse keeps the host",
+  );
   for (const workspace of ["forbidden", "unknown"] as const) {
     assert.deepEqual(
       reconcileHost(host, { workspace, lakehouse: "unknown" }),
@@ -922,14 +913,9 @@ test("a saved host is cleared only when Fabric says it is gone", () => {
       workspace,
     );
   }
-  assert.deepEqual(
-    reconcileHost(host, { ...found, lakehouse: "unknown", lakehouseName: "x" }),
-    { action: "keep" },
-    "an unconfirmed Lakehouse keeps its saved name",
-  );
 });
 
-test("a saved host takes current names and its workspace's current capacity", () => {
+test("a saved host takes its workspace's current capacity", () => {
   const host: HostedCompute = {
     tenantId: TENANT,
     capacityId: CAP,
@@ -941,23 +927,18 @@ test("a saved host takes current names and its workspace's current capacity", ()
     lakehouseId: LH,
     lakehouseName: "old",
   };
-  const renamed = reconcileHost(host, {
-    workspace: "found",
-    lakehouse: "found",
-    capacityId: CAP.toUpperCase(),
-    workspaceName: "Sandbox",
-    lakehouseName: "scratch",
-  });
-  assert.deepEqual(renamed, {
-    action: "update",
-    profile: { ...host, workspaceName: "Sandbox", lakehouseName: "scratch" },
-  });
+  assert.deepEqual(
+    reconcileHost(host, {
+      workspace: "found",
+      lakehouse: "found",
+      capacityId: CAP.toUpperCase(),
+    }),
+    { action: "keep" },
+  );
   const moved = reconcileHost(host, {
     workspace: "found",
     lakehouse: "found",
     capacityId: OTHER_CAP,
-    workspaceName: "Old",
-    lakehouseName: "old",
   });
   assert.equal(moved.action, "update");
   const profile = moved.action === "update" ? moved.profile : undefined;
@@ -987,5 +968,35 @@ test("an unnamed capacity is shown as its full ID, never as an ID prefix", () =>
     }),
     "mine",
   );
-  assert.equal(describeCompute(base), CAP);
+  assert.equal(describeCompute(base), "capacity", "no ID in the status bar");
+  for (const hidden of [`Capacity ${CAP.slice(0, 8)}`, CAP.toUpperCase()]) {
+    assert.equal(
+      describeCompute({ ...base, capacityName: hidden }),
+      "capacity",
+    );
+    assert.equal(
+      describeCompute({ ...base, capacityLabel: hidden }),
+      "capacity",
+    );
+  }
+  assert.equal(describeCompute({ ...base, sku: "F8" }), "F8");
+  assert.equal(
+    describeCompute({ ...base, capacityLabel: CAP, capacityName: "Prod" }),
+    "Prod",
+    "an ID-like label falls back to the real name",
+  );
+  assert.equal(
+    describeCompute({
+      ...base,
+      workspaceId: WS,
+      workspaceName: "Sandbox",
+      lakehouseId: LH,
+      lakehouseName: "scratch",
+    }),
+    "Sandbox / scratch · capacity",
+  );
+  assert.equal(
+    describeCompute({ ...base, capacityName: "Prod", sku: "F8" }),
+    "Prod F8",
+  );
 });

@@ -169,9 +169,15 @@ function parseForWrite(localText: string | undefined): Record<string, unknown> {
 
 /** A short human label for the status bar and messages; never shows IDs. */
 export function describeCompute(profile: ComputeProfile): string {
-  const capacity = [capacityDisplayName(profile), profile.sku]
-    .filter((part) => part !== undefined && part.length > 0)
-    .join(" ");
+  const real = (name: string | undefined) =>
+    name === undefined ||
+    isPlaceholderName({ id: profile.capacityId, displayName: name })
+      ? undefined
+      : name;
+  const capacity =
+    [real(profile.capacityLabel) ?? real(profile.capacityName), profile.sku]
+      .filter((part) => part !== undefined && part.length > 0)
+      .join(" ") || "capacity";
   if (hostOf(profile) === undefined) {
     return capacity;
   }
@@ -236,16 +242,14 @@ export function withoutHost(profile: ComputeProfile): ComputeProfile {
 export interface HostCheck {
   readonly workspace: "found" | "missing" | "forbidden" | "unknown";
   readonly capacityId?: string;
-  readonly workspaceName?: string;
   readonly lakehouse: "found" | "missing" | "unknown";
-  readonly lakehouseName?: string;
 }
 
 /**
  * Reconciles a saved execution host with Fabric:
  * - `clear` when its workspace or Lakehouse is definitely gone (404);
- * - `update` with current names and the workspace's current capacity (a
- *   capacity change drops the old capacity's name, SKU and label);
+ * - `update` with the workspace's current capacity (a capacity change
+ *   drops the old capacity's name, SKU and label);
  * - `keep` when nothing changed or Fabric could not tell (no access,
  *   expired sign-in, offline), so a transient failure never wipes the host.
  */
@@ -262,31 +266,18 @@ export function reconcileHost(
   if (check.workspace !== "found") {
     return { action: "keep" };
   }
-  let updated: ComputeProfile = profile;
   if (
-    check.workspaceName !== undefined &&
-    check.workspaceName !== profile.workspaceName
+    check.capacityId === undefined ||
+    !GUID.test(check.capacityId) ||
+    check.capacityId.toLowerCase() === profile.capacityId.toLowerCase()
   ) {
-    updated = { ...updated, workspaceName: check.workspaceName };
+    return { action: "keep" };
   }
-  if (
-    check.lakehouse === "found" &&
-    check.lakehouseName !== undefined &&
-    check.lakehouseName !== profile.lakehouseName
-  ) {
-    updated = { ...updated, lakehouseName: check.lakehouseName };
-  }
-  if (
-    check.capacityId !== undefined &&
-    GUID.test(check.capacityId) &&
-    check.capacityId.toLowerCase() !== profile.capacityId.toLowerCase()
-  ) {
-    const { capacityName: _n, sku: _s, capacityLabel: _l, ...rest } = updated;
-    updated = { ...rest, capacityId: check.capacityId };
-  }
-  return updated === profile
-    ? { action: "keep" }
-    : { action: "update", profile: updated };
+  const { capacityName: _n, sku: _s, capacityLabel: _l, ...rest } = profile;
+  return {
+    action: "update",
+    profile: { ...rest, capacityId: check.capacityId },
+  };
 }
 
 function invalid(why: string, cause?: unknown): TargetConfigError {

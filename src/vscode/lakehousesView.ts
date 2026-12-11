@@ -664,10 +664,10 @@ export function attachedNodes(
 }
 
 /**
- * A Lakehouse row: a default that exists in Fabric shows a link, one that
- * does not a warning; attached rows are checked. Only rows known to exist
- * offer Set as Default. Read-only rows (Repo) show the state without
- * actions; changes happen in the Lakehouses view.
+ * A Lakehouse row: a default known to exist in Fabric shows a link;
+ * attached rows are checked. Only rows known to exist offer Set as
+ * Default. Read-only rows (Repo) show the state without actions; changes
+ * happen in the Lakehouses view.
  */
 export function lakehouseTreeItem(
   node: LakehouseNode,
@@ -675,7 +675,7 @@ export function lakehouseTreeItem(
   readOnly = false,
   /** Expands into its OneLake Tables and Files (Lakehouses view only). */
   expandable = false,
-  /** True when it exists in Fabric, false when not, else not known yet. */
+  /** True when it is known to exist in Fabric. */
   live?: boolean,
 ): vscode.TreeItem {
   const name =
@@ -688,26 +688,15 @@ export function lakehouseTreeItem(
       ? vscode.TreeItemCollapsibleState.Collapsed
       : vscode.TreeItemCollapsibleState.None,
   );
-  const missing = live === false;
   item.description = node.isDefault
-    ? missing
-      ? "default · not found in Fabric"
-      : "default"
+    ? "default"
     : node.attached
-      ? missing
-        ? "attached · not found in Fabric"
-        : "attached"
+      ? "attached"
       : undefined;
-  item.iconPath = missing
-    ? new vscode.ThemeIcon(
-        "warning",
-        new vscode.ThemeColor("list.warningForeground"),
-      )
-    : node.isDefault
-      ? live === true
-        ? new vscode.ThemeIcon("link")
-        : new vscode.ThemeIcon("database")
-      : node.attached
+  item.iconPath =
+    node.isDefault && live === true
+      ? new vscode.ThemeIcon("link")
+      : node.attached && !node.isDefault
         ? new vscode.ThemeIcon("check")
         : new vscode.ThemeIcon("database");
   item.tooltip = node.isDefault
@@ -715,10 +704,6 @@ export function lakehouseTreeItem(
     : node.attached
       ? `Attached to ${notebookName(node.notebook)}.`
       : `Not attached to ${notebookName(node.notebook)}.`;
-  if (missing) {
-    item.tooltip +=
-      " Fabric reports that it no longer exists: detach it, or set a Lakehouse that exists as default.";
-  }
   if (readOnly) {
     item.tooltip += " Manage it in the Lakehouses view.";
     item.contextValue = "fabricRepoLakehouse";

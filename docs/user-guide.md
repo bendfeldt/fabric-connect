@@ -196,9 +196,8 @@ notebook selected in **Repo** (named in the view title):
 
 - **Attached to this notebook** — its Lakehouses, the default first. The
   default shows a **link** icon once Fabric confirms it exists (it appears
-  in a workspace listing, or a read of it succeeds); a warning icon and
-  "not found in Fabric" when Fabric reports it gone; a plain Lakehouse icon
-  while that is not known yet. The view's refresh button checks again.
+  in a workspace listing, or a read of it succeeds), otherwise a plain
+  Lakehouse icon. The view's refresh button checks again.
 - One group per **accessible workspace**, each listing its
   Lakehouses when expanded; attached ones are checked. Signed out: a
   **Sign In** link instead of a list.
@@ -244,9 +243,8 @@ is saved and reused until you select another one.
 
 After sign-in (and on a tenant change) the saved host is checked against
 Fabric with two reads. If its workspace or Lakehouse no longer exists, the
-host is **removed** and a warning offers **Select Execution Host**. Current
-workspace and Lakehouse names are saved, and if the workspace moved to
-another capacity, the capacity ID follows it (the old capacity's name, SKU
+host is **removed** and a warning offers **Select Execution Host**. If the
+workspace moved to another capacity, the capacity ID follows it (the old capacity's name, SKU
 and your capacity label are dropped). When Fabric cannot answer (no access,
 expired sign-in, offline) the host is kept.
 

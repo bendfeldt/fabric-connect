@@ -133,8 +133,8 @@ export class ComputeConnection implements vscode.Disposable {
 
   /**
    * Checks the saved execution host against Fabric (two GETs). A host whose
-   * workspace or Lakehouse is gone (404) is cleared with a warning; current
-   * names and the workspace's current capacity are saved; anything Fabric
+   * workspace or Lakehouse is gone (404) is cleared with a warning; the
+   * workspace's current capacity is saved; anything Fabric
    * cannot answer (no access, expired sign-in, offline) keeps the host.
    * Then fills the capacity's real name when one is visible.
    */
