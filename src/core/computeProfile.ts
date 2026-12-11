@@ -17,6 +17,7 @@
  */
 
 import { TargetConfigError } from "./errors";
+import { isPlaceholderName } from "./fabricCatalog";
 import { LOCAL_OVERRIDE_FILE } from "./targetResolver";
 import { isRecord } from "./types";
 
@@ -168,10 +169,9 @@ function parseForWrite(localText: string | undefined): Record<string, unknown> {
 
 /** A short human label for the status bar and messages; never shows IDs. */
 export function describeCompute(profile: ComputeProfile): string {
-  const capacity =
-    [capacityDisplayName(profile), profile.sku]
-      .filter((part) => part !== undefined && part.length > 0)
-      .join(" ") || "capacity";
+  const capacity = [capacityDisplayName(profile), profile.sku]
+    .filter((part) => part !== undefined && part.length > 0)
+    .join(" ");
   if (hostOf(profile) === undefined) {
     return capacity;
   }
@@ -189,11 +189,20 @@ export function isValidCapacityLabel(value: unknown): value is string {
   );
 }
 
-/** The capacity's name as shown: the user's label, else the listed name. */
-export function capacityDisplayName(
-  profile: ComputeProfile,
-): string | undefined {
-  return profile.capacityLabel ?? profile.capacityName;
+/**
+ * The capacity as shown: the user's label, else its real name, else its full
+ * ID (as the Fabric capacity settings show it). A missing name, the ID, or
+ * the `Capacity <id prefix>` earlier versions saved are not real names.
+ */
+export function capacityDisplayName(profile: ComputeProfile): string {
+  if (profile.capacityLabel !== undefined) {
+    return profile.capacityLabel;
+  }
+  const name = profile.capacityName;
+  return name === undefined ||
+    isPlaceholderName({ id: profile.capacityId, displayName: name })
+    ? profile.capacityId
+    : name;
 }
 
 /** A compute profile whose host Lakehouse is set. */
@@ -221,6 +230,63 @@ export function withoutHost(profile: ComputeProfile): ComputeProfile {
     ...rest
   } = profile;
   return rest;
+}
+
+/** What Fabric currently says about a saved host (see `probeLivyHost`). */
+export interface HostCheck {
+  readonly workspace: "found" | "missing" | "forbidden" | "unknown";
+  readonly capacityId?: string;
+  readonly workspaceName?: string;
+  readonly lakehouse: "found" | "missing" | "unknown";
+  readonly lakehouseName?: string;
+}
+
+/**
+ * Reconciles a saved execution host with Fabric:
+ * - `clear` when its workspace or Lakehouse is definitely gone (404);
+ * - `update` with current names and the workspace's current capacity (a
+ *   capacity change drops the old capacity's name, SKU and label);
+ * - `keep` when nothing changed or Fabric could not tell (no access,
+ *   expired sign-in, offline), so a transient failure never wipes the host.
+ */
+export function reconcileHost(
+  profile: HostedCompute,
+  check: HostCheck,
+):
+  | { readonly action: "clear" }
+  | { readonly action: "update"; readonly profile: ComputeProfile }
+  | { readonly action: "keep" } {
+  if (check.workspace === "missing" || check.lakehouse === "missing") {
+    return { action: "clear" };
+  }
+  if (check.workspace !== "found") {
+    return { action: "keep" };
+  }
+  let updated: ComputeProfile = profile;
+  if (
+    check.workspaceName !== undefined &&
+    check.workspaceName !== profile.workspaceName
+  ) {
+    updated = { ...updated, workspaceName: check.workspaceName };
+  }
+  if (
+    check.lakehouse === "found" &&
+    check.lakehouseName !== undefined &&
+    check.lakehouseName !== profile.lakehouseName
+  ) {
+    updated = { ...updated, lakehouseName: check.lakehouseName };
+  }
+  if (
+    check.capacityId !== undefined &&
+    GUID.test(check.capacityId) &&
+    check.capacityId.toLowerCase() !== profile.capacityId.toLowerCase()
+  ) {
+    const { capacityName: _n, sku: _s, capacityLabel: _l, ...rest } = updated;
+    updated = { ...rest, capacityId: check.capacityId };
+  }
+  return updated === profile
+    ? { action: "keep" }
+    : { action: "update", profile: updated };
 }
 
 function invalid(why: string, cause?: unknown): TargetConfigError {

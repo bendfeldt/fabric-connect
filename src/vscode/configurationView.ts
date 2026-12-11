@@ -187,7 +187,8 @@ export class ConfigurationView
   /** Why a capacity shows the name it does, when that needs saying. */
   private capacityTooltip(p: ComputeProfile): string | undefined {
     if (p.capacityLabel !== undefined) {
-      return `Your name for this capacity (listed as '${p.capacityName ?? p.capacityId}'). Rename it with the pencil.`;
+      const { capacityLabel: _label, ...listed } = p;
+      return `Your name for this capacity (listed as '${capacityDisplayName(listed)}'). Rename it with the pencil.`;
     }
     const hidden = this.nameHiddenReason(p);
     return hidden === undefined
@@ -249,9 +250,7 @@ export class ConfigurationView
     details.push({
       kind: "detail",
       label: "Capacity",
-      value: [capacityDisplayName(p) ?? unnamed, p.sku]
-        .filter(Boolean)
-        .join(" · "),
+      value: [capacityDisplayName(p), p.sku].filter(Boolean).join(" · "),
       icon: "server",
       contextValue: "fabricConfigCapacity",
       tooltip: this.capacityTooltip(p),

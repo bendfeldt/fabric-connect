@@ -492,6 +492,42 @@ test("Lakehouses view rows browse OneLake with the explorer's table and file act
   }
 });
 
+test("Lakehouse row actions follow attached, default and live state", () => {
+  const entries = manifest.contributes.menus["view/item/context"].filter(
+    (e) =>
+      (e.when ?? "").includes("view == fabricConnect.lakehouses") &&
+      e.command.startsWith("fabric-connect.lakehouses."),
+  );
+  // Evaluates `viewItem =~ /re/` and `viewItem !~ /re/` terms.
+  const shown = (command: string, viewItem: string) =>
+    entries
+      .filter((e) => e.command === command)
+      .every((e) =>
+        [
+          ...(e.when ?? "").matchAll(/viewItem (=~|!~) \/(.+?)\/(?=\s|$)/g),
+        ].every(
+          ([, op, re]) => new RegExp(re).test(viewItem) === (op === "=~"),
+        ),
+      );
+  const attach = "fabric-connect.lakehouses.attach";
+  const setDefault = "fabric-connect.lakehouses.setDefault";
+  const detach = "fabric-connect.lakehouses.detach";
+  assert.ok(shown(attach, "fabricLakehouse"));
+  assert.ok(shown(attach, "fabricLakehouse live"));
+  assert.ok(!shown(attach, "fabricLakehouse attached live"));
+  assert.ok(shown(setDefault, "fabricLakehouse live"));
+  assert.ok(shown(setDefault, "fabricLakehouse attached live"));
+  assert.ok(!shown(setDefault, "fabricLakehouse attached"), "not live");
+  assert.ok(!shown(setDefault, "fabricLakehouse attached default live"));
+  assert.ok(shown(detach, "fabricLakehouse attached"));
+  assert.ok(shown(detach, "fabricLakehouse attached default live"));
+  assert.ok(!shown(detach, "fabricLakehouse live"));
+  const icon = manifest.contributes.commands.find(
+    (c) => c.command === setDefault,
+  ) as { icon?: string } | undefined;
+  assert.equal(icon?.icon, "$(link)");
+});
+
 test("the icon and entry point referenced by the manifest exist", () => {
   assert.ok(
     manifest.icon !== undefined && existsSync(path.join(ROOT, manifest.icon)),

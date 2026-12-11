@@ -21,7 +21,7 @@
  * running on compute is refused: that is the wrong-client failure mode.
  */
 
-import { type ComputeProfile, hostOf } from "./computeProfile";
+import { type ComputeProfile, type HostCheck, hostOf } from "./computeProfile";
 import {
   ComputeError,
   DefaultLakehouseUnboundError,
@@ -197,12 +197,7 @@ export function computeHost(
 }
 
 /** What two reads found about a Livy host's workspace and Lakehouse. */
-export interface HostProbe {
-  readonly workspace: "found" | "missing" | "forbidden" | "unknown";
-  /** The workspace's capacity, when the workspace was found. */
-  readonly capacityId?: string;
-  readonly lakehouse: "found" | "missing" | "unknown";
-}
+export type HostProbe = HostCheck;
 
 /**
  * Reads the host's workspace and Lakehouse (two GETs), to explain a failed
@@ -216,8 +211,15 @@ export async function probeLivyHost(
     error instanceof FabricApiError ? error.status : undefined;
   let workspace: HostProbe["workspace"] = "unknown";
   let capacityId: string | undefined;
+  let workspaceName: string | undefined;
+  let lakehouseName: string | undefined;
+  const text = (value: unknown) =>
+    typeof value === "string" && value.trim().length > 0 ? value : undefined;
   try {
-    const response = await api.request<{ capacityId?: unknown }>({
+    const response = await api.request<{
+      capacityId?: unknown;
+      displayName?: unknown;
+    }>({
       method: "GET",
       path: `/workspaces/${target.workspaceId}`,
       tenantId: target.tenantId,
@@ -226,6 +228,7 @@ export async function probeLivyHost(
     if (typeof response.body?.capacityId === "string") {
       capacityId = response.body.capacityId;
     }
+    workspaceName = text(response.body?.displayName);
   } catch (error) {
     const code = status(error);
     workspace =
@@ -238,12 +241,13 @@ export async function probeLivyHost(
   let lakehouse: HostProbe["lakehouse"] = "unknown";
   if (workspace === "found") {
     try {
-      await api.request({
+      const response = await api.request<{ displayName?: unknown }>({
         method: "GET",
         path: `/workspaces/${target.workspaceId}/lakehouses/${target.lakehouseId}`,
         tenantId: target.tenantId,
       });
       lakehouse = "found";
+      lakehouseName = text(response.body?.displayName);
     } catch (error) {
       lakehouse = status(error) === 404 ? "missing" : "unknown";
     }
@@ -252,6 +256,8 @@ export async function probeLivyHost(
     workspace,
     lakehouse,
     ...(capacityId === undefined ? {} : { capacityId }),
+    ...(workspaceName === undefined ? {} : { workspaceName }),
+    ...(lakehouseName === undefined ? {} : { lakehouseName }),
   };
 }
 

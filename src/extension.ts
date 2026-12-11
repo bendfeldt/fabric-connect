@@ -45,6 +45,7 @@ import {
   notebookTypeOf,
 } from "./vscode/lakehouseAttachments";
 import { LakehouseBindingStore } from "./vscode/lakehouseBindingStore";
+import { LakehouseLiveness } from "./vscode/lakehouseLiveness";
 import { type LakehouseNode, LakehousesView } from "./vscode/lakehousesView";
 import { type RepoNode, RepoView } from "./vscode/repoView";
 import { FabricExplorer } from "./vscode/explorer";
@@ -289,12 +290,16 @@ export function activate(context: vscode.ExtensionContext): void {
   );
   // Lakehouses attached to the active (or Repo-selected) notebook, offered
   // from accessible workspaces in the selected tenant.
+  const liveness = new LakehouseLiveness(apiClient, async () =>
+    signIn.tenant(),
+  );
   const lakehousesView = new LakehousesView(
     apiClient,
     async () => signIn.tenant(),
     bindingStore,
     attachmentSources,
     oneLake,
+    liveness,
   );
   const lakehousesTree = vscode.window.createTreeView(
     "fabricConnect.lakehouses",
@@ -312,6 +317,7 @@ export function activate(context: vscode.ExtensionContext): void {
     workspaceRoot,
     (id) => lakehousesView.nameOf(id),
     attachmentSources,
+    liveness,
   );
   const repoTree = vscode.window.createTreeView("fabricConnect.repo", {
     treeDataProvider: repoView,
@@ -359,7 +365,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const textDiff = new NotebookTextDiff();
   void signIn
     .restore()
-    .then(() => computeConnection.refreshCapacityName(signIn.tenant()));
+    .then(() => computeConnection.validateHost(signIn.tenant()));
 
   // The session commands act on: the active notebook's, else the one plain
   // files run on.
@@ -385,6 +391,7 @@ export function activate(context: vscode.ExtensionContext): void {
       void controller.refreshHostStatus();
     }),
     controller,
+    liveness,
     codeRunner,
     stager,
     resultsPanel,
@@ -442,7 +449,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
     vscode.commands.registerCommand("fabric-connect.lakehouses.refresh", () =>
-      lakehousesView.refresh(),
+      lakehousesView.recheck(),
     ),
     vscode.commands.registerCommand(
       "fabric-connect.lakehouses.attach",
@@ -503,10 +510,12 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     signIn,
     signIn.onDidChange(() => {
-      void computeConnection.refreshCapacityName(signIn.tenant());
+      void computeConnection.validateHost(signIn.tenant());
       refreshExplorers();
       configurationView.refresh();
-      lakehousesView.refresh();
+      // Lakehouse checks belong to the previous tenant or sign-in.
+      lakehousesView.recheck();
+      repoView.refresh();
     }),
     // Hovering a GUID anywhere names the Fabric item, workspace or capacity
     // behind it (from the explorer's listings and local .platform files).

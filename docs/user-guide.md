@@ -194,13 +194,17 @@ notebook; invoking the command again reveals the existing panel.
 same as the portal's Lakehouse pane, for the active Fabric notebook or the
 notebook selected in **Repo** (named in the view title):
 
-- **Attached to this notebook** — its Lakehouses, the default first with a
-  yellow star.
+- **Attached to this notebook** — its Lakehouses, the default first. The
+  default shows a **link** icon once Fabric confirms it exists (it appears
+  in a workspace listing, or a read of it succeeds); a warning icon and
+  "not found in Fabric" when Fabric reports it gone; a plain Lakehouse icon
+  while that is not known yet. The view's refresh button checks again.
 - One group per **accessible workspace**, each listing its
   Lakehouses when expanded; attached ones are checked. Signed out: a
   **Sign In** link instead of a list.
 - Inline buttons: **Attach to Notebook** (+), **Set as Default Lakehouse**
-  (star) and **Detach from Notebook** (×). Several Lakehouses can be
+  (link, only on Lakehouses known to exist in Fabric) and **Detach from
+  Notebook** (×). Several Lakehouses can be
   attached; the first one attached becomes the default, and the default
   is what Spark SQL and relative paths resolve against.
 - **Browse a Lakehouse:** expand a Lakehouse row into its OneLake
@@ -219,7 +223,7 @@ Each action writes the notebook file's metadata
 including the default's workspace) and saves it, without opening an
 editor when the notebook is not open; when it is open in the notebook
 editor, `Ctrl+Z` there undoes the change. Repo lists a notebook's attached Lakehouses under it,
-read-only (default starred); change them in the Lakehouses view. Fabric
+read-only (the same icons); change them in the Lakehouses view. Fabric
 Connect never creates a Lakehouse.
 
 ## 5. Select an execution host
@@ -237,6 +241,14 @@ the status bar), then pick:
 The workspace determines the capacity. A workspace on a known paused
 capacity is refused; there is no separate capacity-selection step. The host
 is saved and reused until you select another one.
+
+After sign-in (and on a tenant change) the saved host is checked against
+Fabric with two reads. If its workspace or Lakehouse no longer exists, the
+host is **removed** and a warning offers **Select Execution Host**. Current
+workspace and Lakehouse names are saved, and if the workspace moved to
+another capacity, the capacity ID follows it (the old capacity's name, SKU
+and your capacity label are dropped). When Fabric cannot answer (no access,
+expired sign-in, offline) the host is kept.
 
 The selection is saved under the compatibility key `"compute"` in your
 gitignored `.fabric/local.json` (the extension warns if that file is not in
@@ -569,11 +581,12 @@ views:
 - **Capacity name** — Configuration → Execution host → Capacity shows the
   capacity's real name. It comes from Fabric's capacity list, else Power
   BI's. Both only give it to people with rights on the capacity itself;
-  otherwise it reads `Capacity <id prefix>`, the tooltip says why (and,
+  otherwise it shows the capacity's full ID, as the Fabric capacity
+  settings and admin portal show it; the tooltip says why (and,
   if listing failed, the HTTP status and service message), and the pencil
   (**Name This Capacity…**) lets you give it a name, saved in your
   gitignored `.fabric/local.json`. A real name found later replaces the
-  placeholder automatically.
+  ID automatically.
 - **Repo** — your repo's Fabric items, inside the folders that lead to
   them on disk. A folder holding a `.platform` file is a Fabric item,
   shown by its display name and type, with its own files under it and

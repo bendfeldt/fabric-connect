@@ -170,7 +170,7 @@
         "command": "fabric-connect.lakehouses.setDefault",
         "title": "Set as Default Lakehouse",
         "category": "Fabric",
-        "icon": "$(star-empty)"
+        "icon": "$(link)"
       },
       {
         "command": "fabric-connect.lakehouses.detach",
@@ -632,12 +632,12 @@
         },
         {
           "command": "fabric-connect.lakehouses.attach",
-          "when": "view == fabricConnect.lakehouses && viewItem == fabricLakehouse",
+          "when": "view == fabricConnect.lakehouses && viewItem =~ /^fabricLakehouse( live)?$/",
           "group": "inline@1"
         },
         {
           "command": "fabric-connect.lakehouses.setDefault",
-          "when": "view == fabricConnect.lakehouses && viewItem =~ /^fabricLakehouse\\b/ && viewItem !~ /\\bdefault\\b/",
+          "when": "view == fabricConnect.lakehouses && viewItem =~ /^fabricLakehouse\\b.*\\blive\\b/ && viewItem !~ /\\bdefault\\b/",
           "group": "inline@2"
         },
         {
@@ -647,12 +647,12 @@
         },
         {
           "command": "fabric-connect.lakehouses.attach",
-          "when": "view == fabricConnect.lakehouses && viewItem == fabricLakehouse",
+          "when": "view == fabricConnect.lakehouses && viewItem =~ /^fabricLakehouse( live)?$/",
           "group": "0_attach@1"
         },
         {
           "command": "fabric-connect.lakehouses.setDefault",
-          "when": "view == fabricConnect.lakehouses && viewItem =~ /^fabricLakehouse\\b/ && viewItem !~ /\\bdefault\\b/",
+          "when": "view == fabricConnect.lakehouses && viewItem =~ /^fabricLakehouse\\b.*\\blive\\b/ && viewItem !~ /\\bdefault\\b/",
           "group": "0_attach@2"
         },
         {

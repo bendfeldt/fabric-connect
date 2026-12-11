@@ -174,6 +174,49 @@ test("Configuration presents a complete host Lakehouse before capacity metadata"
   assert.equal(item.description, "Sandbox / scratch");
   view.dispose();
 
+  const capacityId = "22222222-2222-2222-2222-222222222222";
+  const labelled = new ConfigurationView(
+    {
+      current: () => ({ account: "user" }),
+      accountSignedIn: () => true,
+    } as never,
+    async () => ({
+      tenantId: "11111111-1111-1111-1111-111111111111",
+      capacityId,
+      capacityName: "Capacity 22222222",
+      capacityLabel: "Prod",
+      workspaceId: "33333333-3333-3333-3333-333333333333",
+      lakehouseId: "44444444-4444-4444-4444-444444444444",
+    }),
+    () => undefined,
+    async () => ({
+      mode: "remote",
+      label: "Remote",
+      tooltip: "",
+      icon: "cloud",
+    }),
+    () => undefined,
+    () => "isolated",
+  );
+  const host = (await labelled.getChildren()).find(
+    (candidate) => candidate.kind === "compute",
+  );
+  assert.ok(host);
+  const capacityRow = (await labelled.getChildren(host)).find(
+    (candidate) =>
+      candidate.kind === "detail" && candidate.label === "Capacity",
+  );
+  assert.ok(capacityRow);
+  const capacityItem = labelled.getTreeItem(
+    capacityRow,
+  ) as unknown as TestTreeItem & { tooltip?: string };
+  assert.equal(capacityItem.description, "Prod");
+  assert.match(
+    capacityItem.tooltip ?? "",
+    new RegExp(`listed as '${capacityId}'`),
+  );
+  labelled.dispose();
+
   const legacy = new ConfigurationView(
     {
       current: () => ({ account: "user" }),

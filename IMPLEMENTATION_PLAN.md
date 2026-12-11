@@ -10,6 +10,15 @@ includes them.
 
 ## Implemented
 
+- **Execution host validation, capacity ID and Lakehouse icons:** the saved
+  host is reconciled with two GETs after sign-in/tenant change (404 clears
+  it with a warning; names and the workspace's current capacity are saved;
+  forbidden/unknown keeps it). Unnamed capacities show their full ID
+  (legacy `Capacity <prefix>` still recognized). Default Lakehouse rows show
+  a link icon only when listed or a GET succeeds, a warning on 404; Set as
+  Default is offered only on live rows. Live VS Code/Fabric behaviour is
+  unverified; the Environment is not checked.
+
 - **High-concurrency session mode:** opt-in `fabric-connect.sessionMode`
   (`isolated` default, `highConcurrency`), Fabric: Session Mode command and
   Configuration row. HC mode uses Fabric's documented high-concurrency Livy
