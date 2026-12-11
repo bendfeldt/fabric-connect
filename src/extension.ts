@@ -23,6 +23,7 @@ import { computeHost, probeLivyHost } from "./core/livyHost";
 import { DISPLAY_BOOTSTRAP_CODE } from "./core/displayProtocol";
 import {
   LivySessionManager,
+  type SessionMode,
   listLivySessions,
 } from "./core/livySessionManager";
 import { CachedItemIndex } from "./core/localItemIndex";
@@ -112,6 +113,12 @@ export function activate(context: vscode.ExtensionContext): void {
   // Only notebook-shaped folder targets are currently registered.
   targetResolver.registerItemType("notebook", { itemType: "notebook" });
 
+  const sessionMode = (): SessionMode =>
+    vscode.workspace
+      .getConfiguration("fabric-connect")
+      .get<string>("sessionMode") === "highConcurrency"
+      ? "highConcurrency"
+      : "isolated";
   const livyManager = new LivySessionManager(
     apiClient,
     {
@@ -121,7 +128,11 @@ export function activate(context: vscode.ExtensionContext): void {
       },
     },
     // Defines display() in every session so DataFrames render as tables.
-    { bootstrap: { code: DISPLAY_BOOTSTRAP_CODE, kind: "pyspark" }, logger },
+    {
+      bootstrap: { code: DISPLAY_BOOTSTRAP_CODE, kind: "pyspark" },
+      logger,
+      sessionMode,
+    },
   );
 
   const readFile = async (filePath: string): Promise<string | undefined> => {
@@ -274,6 +285,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       return { name: entries[0][0], variableCount: entries[0][1].length };
     },
+    sessionMode,
   );
   // Lakehouses attached to the active (or Repo-selected) notebook, offered
   // from accessible workspaces in the selected tenant.
@@ -349,6 +361,23 @@ export function activate(context: vscode.ExtensionContext): void {
     .restore()
     .then(() => computeConnection.refreshCapacityName(signIn.tenant()));
 
+  // The session commands act on: the active notebook's, else the one plain
+  // files run on.
+  const activeSessionHost = async () => {
+    const uri = activeFabricNotebookUri();
+    const notebook =
+      uri === undefined ? undefined : await fabricNotebookFor(uri);
+    return notebook !== undefined && isFabricNotebook(notebook)
+      ? resolveNotebookHost(
+          notebook,
+          targetResolver,
+          compute,
+          () => signIn.tenant(),
+          attachmentSources,
+        )
+      : computeHost(await compute());
+  };
+
   context.subscriptions.push(
     output,
     computeConnection,
@@ -382,7 +411,10 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     stager.onDidChange(() => configurationView.refresh()),
     vscode.workspace.onDidChangeConfiguration((event) => {
-      if (event.affectsConfiguration("fabric-connect.variableLibraries")) {
+      if (
+        event.affectsConfiguration("fabric-connect.variableLibraries") ||
+        event.affectsConfiguration("fabric-connect.sessionMode")
+      ) {
         configurationView.refresh();
       }
     }),
@@ -563,20 +595,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
     vscode.commands.registerCommand("fabric-connect.stopLivySession", () =>
       runReportingErrors(async () => {
-        const uri = activeFabricNotebookUri();
-        const notebook =
-          uri === undefined ? undefined : await fabricNotebookFor(uri);
-        // Without a notebook: the session plain files run on.
-        const host =
-          notebook !== undefined && isFabricNotebook(notebook)
-            ? await resolveNotebookHost(
-                notebook,
-                targetResolver,
-                compute,
-                () => signIn.tenant(),
-                attachmentSources,
-              )
-            : computeHost(await compute());
+        const host = await activeSessionHost();
         if (host === undefined) {
           void vscode.window.showWarningMessage(
             "No Livy session to stop: open the Fabric notebook whose session is running, or select an execution host and run host-dependent code before trying again.",
@@ -587,6 +606,63 @@ export function activate(context: vscode.ExtensionContext): void {
         void vscode.window.showInformationMessage(
           `Livy session on ${host.label} stopped.`,
         );
+      }),
+    ),
+
+    vscode.commands.registerCommand("fabric-connect.sessionMode", () =>
+      runReportingErrors(async () => {
+        const previous = sessionMode();
+        const modes = [
+          {
+            label: "Isolated",
+            detail:
+              "Each notebook runs in its own Livy session; files share one.",
+            mode: "isolated" as const,
+          },
+          {
+            label: "High concurrency",
+            detail:
+              "Notebooks and files share one Spark session per host Lakehouse; each notebook keeps its own REPL.",
+            mode: "highConcurrency" as const,
+          },
+        ];
+        const choice = await vscode.window.showQuickPick(
+          modes.map((item) => ({
+            ...item,
+            description: item.mode === previous ? "current" : undefined,
+          })),
+          { placeHolder: "How Livy sessions are shared between runs" },
+        );
+        if (choice === undefined || choice.mode === previous) {
+          return;
+        }
+        await vscode.workspace
+          .getConfiguration("fabric-connect")
+          .update(
+            "sessionMode",
+            choice.mode,
+            vscode.workspace.workspaceFolders?.length
+              ? vscode.ConfigurationTarget.Workspace
+              : vscode.ConfigurationTarget.Global,
+          );
+        // The mode is saved either way; an unresolvable host just means
+        // there is no previous-mode session to offer to stop.
+        const host = await activeSessionHost().catch(() => undefined);
+        if (
+          host === undefined ||
+          !livyManager.hasSession(host.target, previous)
+        ) {
+          return;
+        }
+        const stop = "Stop It";
+        const answer = await vscode.window.showInformationMessage(
+          `Session mode is now ${choice.label}. The ${previous === "isolated" ? "isolated" : "high-concurrency"} session on ${host.label} is still running.`,
+          stop,
+          "Keep Running",
+        );
+        if (answer === stop) {
+          await livyManager.stopSession(host.target, previous);
+        }
       }),
     ),
 
@@ -610,14 +686,13 @@ export function activate(context: vscode.ExtensionContext): void {
             attachmentSources,
           ),
         );
-        await livyManager.stopSession(host.target);
         await vscode.window.withProgress(
           {
             location: vscode.ProgressLocation.Notification,
             title: `Starting a new Livy session on ${host.label}…`,
             cancellable: true,
           },
-          (_progress, token) => livyManager.startSession(host.target, token),
+          (_progress, token) => livyManager.restartSession(host.target, token),
         );
         void vscode.window.showInformationMessage(
           `Livy session on ${host.label} restarted.`,
@@ -733,7 +808,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 title: `Starting a new Livy session on ${host?.label}…`,
                 cancellable: true,
               },
-              (_progress, token) => livyManager.startSession(target, token),
+              (_progress, token) => livyManager.restartSession(target, token),
             );
           },
         );

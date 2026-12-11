@@ -40,6 +40,14 @@ test("Livy session lifecycle writes are allowed", () => {
   check(req("DELETE", `${LIVY}/sessions/42`));
 });
 
+test("high-concurrency REPL lifecycle writes are allowed", () => {
+  const hc = `${LIVY}/highConcurrencySessions`;
+  check(req("POST", hc, { body: { sessionTag: "t" } }));
+  check(req("POST", `${hc}/livy-1/repls/repl-2/statements`, { body: {} }));
+  check(req("POST", `${hc}/livy-1/repls/repl-2/statements/7/cancel`));
+  check(req("DELETE", `${hc}/hc-3`));
+});
+
 test("Livy batches (Spark jobs from local files) can be submitted and cancelled", () => {
   check(req("POST", `${LIVY}/batches`, { body: { file: "abfss://x" } }));
   check(req("DELETE", `${LIVY}/batches/7`));
@@ -83,6 +91,10 @@ test("allowlist cannot be satisfied by traversal, encoding or query strings", ()
     `${LIVY}/sessions/42/statements#x`,
     `/x${LIVY}/sessions`,
     `${LIVY}/sessions/42/statements/7/cancel/extra`,
+    `${LIVY}/highConcurrencySessions/../../../items`,
+    `${LIVY}/highConcurrencySessions/1/repls/%2e%2e/statements`,
+    `${LIVY}/highConcurrencySessions/1/statements`,
+    `${LIVY}/highConcurrencySessions/1/repls/2/statements/7/cancel/extra`,
   ];
   for (const p of tricks) {
     assert.throws(() => check(req("POST", p)), LocalFirstViolationError, p);
@@ -203,6 +215,10 @@ test("the allowlist is exactly the reviewed set (changing it is a plan change)",
       "DELETE stop a Livy session",
       "POST run a Livy statement",
       "POST cancel a Livy statement",
+      "POST acquire a high-concurrency Livy REPL",
+      "DELETE release a high-concurrency Livy REPL",
+      "POST run a statement in a high-concurrency Livy REPL",
+      "POST cancel a statement in a high-concurrency Livy REPL",
       "POST submit a Livy batch (a Spark job from local files)",
       "DELETE cancel a Livy batch",
       "POST read an item definition (pull it into the repo)",

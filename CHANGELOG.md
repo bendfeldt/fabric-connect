@@ -6,6 +6,14 @@ workflow; each GitHub Release carries the matching `.vsix`.
 
 ## Unreleased
 
+- **High-concurrency session mode** — the new `fabric-connect.sessionMode`
+  setting (**Fabric: Session Mode**, or the Configuration view) can share one
+  Spark session between notebooks and plain files through Fabric's
+  high-concurrency Livy API: each notebook keeps its own REPL, packed into
+  one Livy session per host Lakehouse and Environment. Isolated remains the
+  default and is unchanged. The write allowlist gains the four
+  high-concurrency REPL routes. Restart now replaces a session in place.
+
 ## 1.5.0 — 2026-11-20
 
 - **Notebook-only repos can use Local mode** — when no Python package source root exists, module staging is skipped while local `%run` references continue to expand from Fabric source notebooks.

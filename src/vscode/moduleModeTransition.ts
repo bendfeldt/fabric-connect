@@ -13,7 +13,8 @@ export async function restartTrackedSessionAfterModeChange(
       }
     | undefined,
   target: LivyTarget | undefined,
-  sessions: Pick<ILivySessionManager, "hasSession" | "stopSession">,
+  sessions: Pick<ILivySessionManager, "hasSession">,
+  /** Replaces the tracked session (see `ILivySessionManager.restartSession`). */
   restart: (target: LivyTarget) => Promise<void>,
 ): Promise<boolean> {
   const shouldRestart =
@@ -27,7 +28,6 @@ export async function restartTrackedSessionAfterModeChange(
   if (!shouldRestart || target === undefined || !sessions.hasSession(target)) {
     return false;
   }
-  await sessions.stopSession(target);
   await restart(target);
   return true;
 }

@@ -10,6 +10,17 @@ includes them.
 
 ## Implemented
 
+- **High-concurrency session mode:** opt-in `fabric-connect.sessionMode`
+  (`isolated` default, `highConcurrency`), Fabric: Session Mode command and
+  Configuration row. HC mode uses Fabric's documented high-concurrency Livy
+  API: a REPL per notebook/file runner, packed by a hashed `sessionTag` and
+  identical conf (`spark.highConcurrency.max` 10), client-serialized
+  acquires per tag, acquire-before-delete restarts, and a status check before
+  dropping a REPL on a failed submit. Four HC routes were added to the write
+  allowlist. Native tests use scripted HTTP; live Fabric behaviour is
+  unverified, including packing, the HC statement error for a dead shared
+  session and stopping an `HC_…` session from Show Livy Sessions.
+
 - **Notebook-only Local mode:** explicit Local Python module mode no longer fails when source-root discovery finds no package folders; staging becomes a no-op and existing recursive local `%run` expansion remains responsible for referenced Fabric source notebooks. Explicit invalid source roots still fail validation. Live VS Code/Fabric validation remains unverified.
 - **Local notebook execution bridge:** notebook-scoped Livy sessions and module
   scratch paths; a private module-level execution descriptor in notebook and

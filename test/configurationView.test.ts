@@ -92,6 +92,7 @@ test("Configuration shows the Variable Library status and opens its picker", asy
       icon: "cloud",
     }),
     () => ({ name: "settings", variableCount: 2 }),
+    () => "highConcurrency",
   );
   const nodes = await view.getChildren();
   const libraryNode = nodes.find((node) => node.kind === "variableLibrary");
@@ -101,6 +102,11 @@ test("Configuration shows the Variable Library status and opens its picker", asy
   assert.equal(item.description, "settings · 2 variables");
   assert.equal(item.command?.command, "fabric-connect.variableLibrary");
   assert.equal(item.contextValue, "fabricConfigVariableLibrary");
+  const modeNode = nodes.find((node) => node.kind === "sessionMode");
+  assert.ok(modeNode);
+  const modeItem = view.getTreeItem(modeNode) as unknown as TestTreeItem;
+  assert.equal(modeItem.description, "High concurrency");
+  assert.equal(modeItem.command?.command, "fabric-connect.sessionMode");
   view.dispose();
 
   const emptyView = new ConfigurationView(
@@ -117,6 +123,7 @@ test("Configuration shows the Variable Library status and opens its picker", asy
       icon: "cloud",
     }),
     () => undefined,
+    () => "isolated",
   );
   const emptyNodes = await emptyView.getChildren();
   const emptyLibraryNode = emptyNodes.find(
@@ -156,6 +163,7 @@ test("Configuration presents a complete host Lakehouse before capacity metadata"
       icon: "cloud",
     }),
     () => undefined,
+    () => "isolated",
   );
   const node = (await view.getChildren()).find(
     (candidate) => candidate.kind === "compute",
@@ -184,6 +192,7 @@ test("Configuration presents a complete host Lakehouse before capacity metadata"
       icon: "cloud",
     }),
     () => undefined,
+    () => "isolated",
   );
   const legacyNode = (await legacy.getChildren()).find(
     (candidate) => candidate.kind === "compute",

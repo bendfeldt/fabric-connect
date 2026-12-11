@@ -9,6 +9,13 @@ export const FABRIC_API_BASE_URL = "https://api.fabric.microsoft.com/v1";
 export const LIVY_API_VERSION = "2023-12-01";
 
 /**
+ * `spark.highConcurrency.max`: REPLs (notebooks) one shared Livy session can
+ * host in high-concurrency mode. Every acquire must send the same value for
+ * Fabric to pack REPLs together (Fabric's maximum is 50).
+ */
+export const HC_MAX_REPLS = 10;
+
+/**
  * Least-privilege delegated scope for the Fabric REST + Livy APIs. We
  * deliberately do not request broad Graph scopes; the management scope below
  * is requested only when the user asks to list their tenants.

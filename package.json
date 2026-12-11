@@ -202,6 +202,11 @@
         "icon": "$(edit)"
       },
       {
+        "command": "fabric-connect.sessionMode",
+        "title": "Fabric: Session Mode (Isolated or High Concurrency)",
+        "icon": "$(edit)"
+      },
+      {
         "command": "fabric-connect.variableLibrary",
         "title": "Fabric: Variable Library",
         "icon": "$(edit)"
@@ -365,6 +370,20 @@
           "default": "",
           "scope": "resource",
           "description": "Workspace-relative selected .whl; direct sibling wheels form a Livy-transferred offline wheelhouse. Pure-Python only; wheel bytes are never written to OneLake."
+        },
+        "fabric-connect.sessionMode": {
+          "type": "string",
+          "enum": [
+            "isolated",
+            "highConcurrency"
+          ],
+          "enumDescriptions": [
+            "Each notebook runs in its own Livy session; plain files share one.",
+            "Notebooks and plain files share one Spark session per host Lakehouse and Environment through Fabric high-concurrency Livy sessions. Each notebook keeps its own REPL (variables are not shared), while Spark resources and session-wide settings are."
+          ],
+          "default": "isolated",
+          "scope": "window",
+          "description": "How Livy sessions are shared between runs. Change it with 'Fabric: Session Mode' or the Configuration view."
         }
       }
     },
@@ -644,6 +663,11 @@
         {
           "command": "fabric-connect.pythonModules",
           "when": "view == fabricConnect.configuration && viewItem == fabricConfigModules",
+          "group": "inline"
+        },
+        {
+          "command": "fabric-connect.sessionMode",
+          "when": "view == fabricConnect.configuration && viewItem == fabricConfigSessionMode",
           "group": "inline"
         },
         {
