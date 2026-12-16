@@ -10,6 +10,18 @@ includes them.
 
 ## Implemented
 
+- **Default Lakehouse menu placement:** both inline and context-menu actions
+  now use VS Code's supported negated regex syntax, rather than `!~`.
+  The manifest regression rejects unsupported conditions and checks both
+  placements against the actual view and row contexts, excluding Repo
+  notebooks, Files/Tables sections and descendants, and already-default or
+  non-live Lakehouses. The regression failed first on the unsupported
+  condition, then all 16 manifest tests and all 421 native tests passed.
+  Changed-file formatting and whitespace checks passed. Live VS Code menu
+  behaviour remains unverified; no packaging, installation or release was
+  performed. Next validation is an authorized Extension Development Host
+  menu-visibility smoke test, without changing notebook metadata.
+
 - **Execution host validation, capacity ID and Lakehouse icons:** the saved
   host is reconciled with two GETs after sign-in/tenant change (404 clears
   it with a warning; the workspace's current capacity is saved;

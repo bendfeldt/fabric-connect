@@ -27,7 +27,10 @@ const manifest = JSON.parse(
       activitybar?: Array<{ id: string; icon: string }>;
     };
     views: Record<string, Array<{ id: string }>>;
-    menus: Record<string, Array<{ command: string; when?: string }>>;
+    menus: Record<
+      string,
+      Array<{ command: string; when?: string; group?: string }>
+    >;
     configuration: { properties: Record<string, unknown> };
     languages?: Array<{ id: string; filenames?: string[] }>;
     configurationDefaults?: Record<string, unknown>;
@@ -493,22 +496,33 @@ test("Lakehouses view rows browse OneLake with the explorer's table and file act
 });
 
 test("Lakehouse row actions follow attached, default and live state", () => {
-  const entries = manifest.contributes.menus["view/item/context"].filter(
-    (e) =>
-      (e.when ?? "").includes("view == fabricConnect.lakehouses") &&
-      e.command.startsWith("fabric-connect.lakehouses."),
+  const entries = manifest.contributes.menus["view/item/context"].filter((e) =>
+    e.command.startsWith("fabric-connect.lakehouses."),
   );
-  // Evaluates `viewItem =~ /re/` and `viewItem !~ /re/` terms.
-  const shown = (command: string, viewItem: string) =>
-    entries
-      .filter((e) => e.command === command)
-      .every((e) =>
-        [
-          ...(e.when ?? "").matchAll(/viewItem (=~|!~) \/(.+?)\/(?=\s|$)/g),
-        ].every(
-          ([, op, re]) => new RegExp(re).test(viewItem) === (op === "=~"),
-        ),
-      );
+  // Only the documented conjunction, equality and regex forms used by these menus.
+  const evaluate = (when: string, view: string, viewItem: string) =>
+    when
+      .split(/\s+&&\s+/)
+      .map((term) => {
+        const equality = /^(view|viewItem) == ([\w.]+)$/.exec(term);
+        if (equality !== null) {
+          return (equality[1] === "view" ? view : viewItem) === equality[2];
+        }
+        const negated = term.startsWith("!(") && term.endsWith(")");
+        const match = /^viewItem =~ \/(.+)\/$/.exec(
+          negated ? term.slice(2, -1) : term,
+        );
+        assert.ok(match, `Unsupported menu condition: ${term}`);
+        return new RegExp(match[1]).test(viewItem) !== negated;
+      })
+      .every(Boolean);
+  const shown = (command: string, viewItem: string) => {
+    const actions = entries.filter((e) => e.command === command);
+    assert.equal(actions.length, 2, `${command}: inline and context menu`);
+    return actions.every((e) =>
+      evaluate(e.when ?? "", "fabricConnect.lakehouses", viewItem),
+    );
+  };
   const attach = "fabric-connect.lakehouses.attach";
   const setDefault = "fabric-connect.lakehouses.setDefault";
   const detach = "fabric-connect.lakehouses.detach";
@@ -522,6 +536,47 @@ test("Lakehouse row actions follow attached, default and live state", () => {
   assert.ok(shown(detach, "fabricLakehouse attached"));
   assert.ok(shown(detach, "fabricLakehouse attached default live"));
   assert.ok(!shown(detach, "fabricLakehouse live"));
+  const defaultActions = entries.filter((e) => e.command === setDefault);
+  assert.deepEqual(defaultActions.map((e) => e.group).sort(), [
+    "0_attach@2",
+    "inline@2",
+  ]);
+  for (const action of defaultActions) {
+    for (const viewItem of [
+      "fabricLakehouse live",
+      "fabricLakehouse attached live",
+    ]) {
+      assert.ok(
+        evaluate(action.when ?? "", "fabricConnect.lakehouses", viewItem),
+      );
+      assert.ok(
+        !evaluate(action.when ?? "", "fabricConnect.repo", viewItem),
+        `${action.group}: wrong view`,
+      );
+    }
+    for (const view of ["fabricConnect.repo", "fabricConnect.lakehouses"]) {
+      for (const viewItem of [
+        "fabricRepoItem runnable type-Notebook",
+        "fabricRepoFolder",
+        "fabricRepoFile",
+        "fabricRepoLakehouse",
+        "fabricBoundLakehouse",
+        "fabricUnboundLakehouse",
+        "fabricFolder",
+        "fabricFile",
+        "fabricTable",
+        "fabricLakehouse",
+        "fabricLakehouse attached",
+        "fabricLakehouse attached default live",
+        "",
+      ]) {
+        assert.ok(
+          !evaluate(action.when ?? "", view, viewItem),
+          `${action.group}: ${view} / ${viewItem}`,
+        );
+      }
+    }
+  }
   const icon = manifest.contributes.commands.find(
     (c) => c.command === setDefault,
   ) as { icon?: string } | undefined;

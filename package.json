@@ -637,7 +637,7 @@
         },
         {
           "command": "fabric-connect.lakehouses.setDefault",
-          "when": "view == fabricConnect.lakehouses && viewItem =~ /^fabricLakehouse\\b.*\\blive\\b/ && viewItem !~ /\\bdefault\\b/",
+          "when": "view == fabricConnect.lakehouses && viewItem =~ /^fabricLakehouse\\b.*\\blive\\b/ && !(viewItem =~ /\\bdefault\\b/)",
           "group": "inline@2"
         },
         {
@@ -652,7 +652,7 @@
         },
         {
           "command": "fabric-connect.lakehouses.setDefault",
-          "when": "view == fabricConnect.lakehouses && viewItem =~ /^fabricLakehouse\\b.*\\blive\\b/ && viewItem !~ /\\bdefault\\b/",
+          "when": "view == fabricConnect.lakehouses && viewItem =~ /^fabricLakehouse\\b.*\\blive\\b/ && !(viewItem =~ /\\bdefault\\b/)",
           "group": "0_attach@2"
         },
         {
