@@ -6,6 +6,8 @@ workflow; each GitHub Release carries the matching `.vsix`.
 
 ## Unreleased
 
+## 1.6.0 — 2026-12-16
+
 - **Execution host is checked against Fabric** — after sign-in and on a
   tenant change, a saved host whose workspace or Lakehouse no longer exists
   is removed with a warning offering **Select Execution Host**, and the
