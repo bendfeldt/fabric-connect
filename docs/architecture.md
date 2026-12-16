@@ -64,18 +64,26 @@ files, Explorer previews and session commands) agrees:
   `POST …/highConcurrencySessions`, polls until the REPL has a Livy session
   and REPL ID, then runs statements at
   `…/highConcurrencySessions/{livySessionId}/repls/{replId}/statements`.
-  Every acquire for a host sends the same hashed `sessionTag` and the same
+  Compatible acquires for a host send the same hashed `sessionTag` and the same
   `conf` (`spark.highConcurrency.max` = `HC_MAX_REPLS`, plus the Environment),
-  so Fabric packs the REPLs into one Livy session. A fresh-session setup
+  requesting reuse of an eligible active Livy session under the same account.
+  Distinct HC handles and REPL IDs can reference the same underlying `sessionId`;
+  matching tags alone do not prove packing. A fresh-session setup
   (a Local wheel) adds its key to the tag, so different wheels never share
   a Livy session. Acquires for one tag are serialized in the client because
   Fabric documents that rapid concurrent acquires may start extra sessions;
-  other clients or a full session can still cause a second one.
+  Fabric controls packing and can return another underlying session if the
+  existing one is full, unavailable or incompatible, or other clients race.
+  Statements always use the returned Livy session and REPL IDs without replay
+  to force sharing.
   Restart acquires the new REPL before deleting the old one, because
   deleting the last REPL ends the shared Livy session; restarts of one
   notebook queue, and a failed restart keeps the old REPL. Cancelling a
   queued acquire or restart returns at once without a request. Saved REPL handles
-  use a separate `livy-hc-session/…` workspace-state key. A failed submit
+  use a separate `livy-hc-session/…` workspace-state key. An empty successful
+  saved-handle GET polls that same resource rather than discarding the handle
+  and acquiring again; timeout leaves the handle and setup state tracked.
+  A failed submit
   asks Fabric for the HC session; only a 404 or a `Dead`/`Killed`/`Failed`
   state drops the handle.
 

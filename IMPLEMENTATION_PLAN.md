@@ -10,6 +10,21 @@ includes them.
 
 ## Implemented
 
+- **High-concurrency saved-REPL reuse:** an empty successful check now polls
+  the saved HC handle instead of discarding it and acquiring again, preserving
+  notebook state and completed wheel setup. Timeout retains the handle/setup
+  state; explicit initial 404 and terminal-handle replacement are unchanged.
+  Both empty-response regressions failed before the one-line correction.
+  TypeScript compilation, all 97 session-manager tests and all 426 native
+  tests passed. Sequential A/B/A coverage checks matching acquisition
+  configuration, separate REPLs, A's reuse, and routing without replay when
+  Fabric returns a different underlying session; compatible wheels share a
+  tag. The guidance now distinguishes HC handles from shared Spark sessions
+  and documents Fabric-controlled fallback. Live packing, cold-start
+  avoidance and REPL isolation remain unverified; next validation is the
+  separately authorized two-notebook recipe in `docs/testing.md`. No
+  installation, packaging or live Fabric operation was performed.
+
 - **Default Lakehouse menu placement:** both inline and context-menu actions
   now use VS Code's supported negated regex syntax, rather than `!~`.
   The manifest regression rejects unsupported conditions and checks both

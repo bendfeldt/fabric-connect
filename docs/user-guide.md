@@ -377,14 +377,20 @@ ones you pick.
 **Session mode: high concurrency.** By default every notebook starts its
 own Livy session (**Isolated**). Run **`Fabric: Session Mode`** (or click
 _Session mode_ in the Configuration view) and pick **High concurrency** to
-share one Spark session: each notebook, and plain files, then get their own
+request shared Spark compute: each notebook, and the plain-file runner, gets its own
 [high-concurrency](https://learn.microsoft.com/en-us/fabric/data-engineering/high-concurrency-livy)
-REPL packed into one Livy session per host Lakehouse and Environment. Only
-the first run pays the cold start. Variables, imports and Python state stay
+REPL. With the same account, host Lakehouse, Environment and compatible library
+setup, successive notebooks use the same session tag and Spark configuration
+to request packing into an existing Livy session. Packed runs avoid an additional
+Spark cold start. Variables, imports and Python state stay
 per notebook; Spark resources are shared, and session-wide effects (such
-as Spark settings) may be visible to the other notebooks. Up to 10 notebooks share one session; more start another.
-Fabric treats packing as a hint, so other clients or a full session can
-still start a second one. In this mode, Stop releases only the active
+as Spark settings) may be visible to the other notebooks. Up to 10 REPLs
+(including the plain-file runner) can share one session. Fabric treats packing
+as a hint, not a guarantee: a full, unavailable or incompatible session, or
+competing acquires from other clients, can lead to another Spark session.
+Each notebook receives a different HC handle and REPL ID even when packed;
+compare the underlying Livy `sessionId` or Spark application ID to confirm sharing.
+In this mode, Stop releases only the active
 notebook's REPL (releasing the last one ends the shared session); Restart
 starts the new REPL before releasing the old one. The monitoring hub shows
 the shared session as `HC_<Lakehouse>_<Livy session ID>`. When you switch
@@ -765,7 +771,7 @@ support this descriptor; this does not emulate all Fabric notebook utilities.
 | `fabric-connect.sourceRoots`       | `[]`       | Explicit workspace-relative Python source folders; in Local mode an empty list uses supported `pyproject.toml` roots, else existing `src`                               |
 | `fabric-connect.pythonModules`     | `auto`     | Resource-scoped `auto`, `local`, `wheel` or `remote`; `auto` selects Local only when `sourceRoots` is non-empty, otherwise Remote                                       |
 | `fabric-connect.localWheel`        | `""`       | Resource-scoped workspace-relative `.whl` path used by Wheel mode                                                                                                       |
-| `fabric-connect.sessionMode`       | `isolated` | `isolated` (a Livy session per notebook) or `highConcurrency` (notebooks and files share one session through high-concurrency REPLs)                                    |
+| `fabric-connect.sessionMode`       | `isolated` | `isolated` (a Livy session per notebook) or `highConcurrency` (separate REPLs request shared Spark compute for compatible hosts/setups; Fabric controls packing)        |
 | `fabric-connect.variableLibraries` | `{}`       | Workspace-scoped selection of one library mapped to explicit variable-name arrays; forward active workspace configuration through the private notebook execution bridge |
 
 HTTP paths are redacted and execution diagnostics use fixed labels, local
