@@ -982,7 +982,7 @@ export class LivySessionManager implements ILivySessionManager {
             }
             return undefined;
           }
-          if (hc === undefined || HC_DEAD_STATES.has(hc.state ?? "")) {
+          if (HC_DEAD_STATES.has(hc?.state ?? "")) {
             return undefined;
           }
           return this.waitForHcReady(target, persisted, token, acquisition, hc);

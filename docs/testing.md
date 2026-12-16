@@ -437,6 +437,42 @@ versions ask you to type a tenant GUID instead.
       `X.Notebook/notebook-content.ipynb`, run a cell, save; `git diff`
       shows only what you changed.
 
+### High-concurrency reuse between notebooks
+
+Run only with separate authorization in a disposable test environment. Record
+the installed source build. Use two local notebooks A and B under the same
+account, tenant, workspace, host Lakehouse, Environment and library setup.
+Select **High concurrency** with available REPL slots; do not stop A before B runs.
+
+1. In A, run:
+
+   ```python
+   fc_hc_marker_a = "A"
+   print(spark.sparkContext.applicationId)
+   ```
+
+2. In B, run:
+
+   ```python
+   assert "fc_hc_marker_a" not in globals()
+   fc_hc_marker_b = "B"
+   print(spark.sparkContext.applicationId)
+   ```
+
+3. Return to A and run `assert fc_hc_marker_a == "A"` and
+   `assert "fc_hc_marker_b" not in globals()`, then print its application ID again.
+   **Expect:** A retains its state, B has separate globals, and A's application
+   ID is unchanged. If Fabric packed the notebooks, B has the same application
+   ID. Distinct HC handles/REPL IDs are expected, not evidence of different
+   Spark sessions.
+4. If B has a different application ID, record it as supported server-side
+   fallback, not proof of client reuse or a guaranteed packing failure.
+   Equal tags or fast runs alone do not prove sharing. Review compatibility and
+   available slots; sanitize runtime output before sharing. These cells only
+   inspect in-memory state and do not write Lakehouse data.
+5. Stop only each test notebook's REPL with that notebook active, then restore
+   the previous session mode. Do not stop a shared session by ID.
+
 ## 5. Your own Python modules
 
 - [ ] In a repo with Fabric source notebooks but no configured, `pyproject.toml`,

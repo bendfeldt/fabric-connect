@@ -2434,10 +2434,11 @@ test("a cell that failed just before the cancel shows its own error", async () =
   }
 });
 
-/** Scripted high-concurrency API: one shared Livy session, a REPL per acquire. */
+/** Scripted HC API: a shared Livy session by default, a REPL per acquire. */
 function hcApi(
   options: {
     state?: (hcId: string) => string;
+    get?: (hcId: string) => unknown;
     submit?: () => unknown;
     del?: (hcId: string) => unknown;
   } = {},
@@ -2470,7 +2471,9 @@ function hcApi(
       (request) => {
         const id = /(hc-\d+)$/.exec(request.path)![1];
         log.push(`get ${id}`);
-        return hc(id, options.state?.(id) ?? "Idle");
+        return options.get === undefined
+          ? hc(id, options.state?.(id) ?? "Idle")
+          : options.get(id);
       },
     ],
     [
@@ -2482,14 +2485,14 @@ function hcApi(
       },
     ],
     [
-      /POST .*\/highConcurrencySessions\/livy-1\/repls\/repl-hc-\d+\/statements$/,
+      /POST .*\/highConcurrencySessions\/livy-\d+\/repls\/repl-hc-\d+\/statements$/,
       (request) => {
         log.push(`submit ${/(repl-hc-\d+)/.exec(request.path)![1]}`);
         return options.submit?.() ?? { id: 7, state: "available" };
       },
     ],
     [
-      /GET .*\/repls\/repl-hc-\d+\/statements\/7$/,
+      /GET .*\/highConcurrencySessions\/livy-\d+\/repls\/repl-hc-\d+\/statements\/7$/,
       () => ({
         id: 7,
         state: "available",
@@ -2548,6 +2551,74 @@ test("high concurrency packs notebooks and files into one tag, one acquire at a 
   ]);
 });
 
+for (const shared of [true, false]) {
+  test(`sequential HC notebooks keep their REPLs when Fabric ${shared ? "shares" : "splits"} the underlying session`, async () => {
+    const { api } = hcApi({
+      get: (id) => ({
+        id,
+        state: "Idle",
+        sessionId: !shared && id === "hc-2" ? "livy-2" : "livy-1",
+        replId: `repl-${id}`,
+      }),
+    });
+    const livy = hcManager(api, memoryStore());
+    const first = {
+      ...TARGET,
+      environmentId: "env-1",
+      sessionScope: "file:///repo/First.Notebook",
+    };
+    const second = {
+      ...first,
+      sessionScope: "file:///repo/Second.Notebook",
+    };
+    for (const [target, code] of [
+      [first, "first"],
+      [second, "second"],
+      [first, "first again"],
+    ] as const) {
+      const result = await livy.execute(
+        target,
+        code,
+        "pyspark",
+        NEVER_CANCELLED,
+      );
+      assert.equal(result.status, "ok");
+    }
+
+    const acquires = api.calls.filter(
+      (call) =>
+        call.method === "POST" &&
+        call.path.endsWith("/highConcurrencySessions"),
+    );
+    assert.equal(acquires.length, 2);
+    assert.deepEqual(acquires[0].body, acquires[1].body);
+    const statements = api.calls.filter((call) =>
+      call.path.includes("/statements"),
+    );
+    const paths = [
+      "livy-1/repls/repl-hc-1/statements",
+      `${shared ? "livy-1" : "livy-2"}/repls/repl-hc-2/statements`,
+      "livy-1/repls/repl-hc-1/statements",
+    ];
+    assert.deepEqual(
+      statements.map(
+        (call) =>
+          `${call.method} ${call.path.split("/highConcurrencySessions/")[1]}`,
+      ),
+      paths.flatMap((path) => [`POST ${path}`, `GET ${path}/7`]),
+    );
+    assert.deepEqual(
+      statements
+        .filter((call) => call.method === "POST")
+        .map((call) => call.body),
+      ["first", "second", "first again"].map((code) => ({
+        code,
+        kind: "pyspark",
+      })),
+    );
+  });
+}
+
 test("high concurrency reattaches a saved REPL and keeps isolated sessions apart", async () => {
   const { api, log } = hcApi();
   const store = memoryStore();
@@ -2567,6 +2638,131 @@ test("high concurrency reattaches a saved REPL and keeps isolated sessions apart
   assert.deepEqual(log, ["get hc-1", "submit repl-hc-1"]);
   assert.equal(reloaded.hasSession(TARGET), true);
   assert.equal(reloaded.hasSession(TARGET, "isolated"), false);
+});
+
+test("an empty saved HC response polls the same REPL without acquiring or repeating setup", async () => {
+  let reloading = false;
+  let checks = 0;
+  const { api, log } = hcApi({
+    get: (id) => {
+      if (reloading && ++checks === 1) {
+        return undefined;
+      }
+      return {
+        id,
+        state: "Idle",
+        sessionId: "livy-1",
+        replId: `repl-${id}`,
+      };
+    },
+  });
+  let setups = 0;
+  const setup = {
+    key: "wheel:sha256-a",
+    requiresFreshSession: true,
+    createStatements: async function* () {
+      setups++;
+      yield { code: "install-wheel", kind: "pyspark" };
+    },
+  };
+  const store = memoryStore();
+  const original = hcManager(api, store);
+  await original.execute(
+    TARGET,
+    "before reload",
+    "pyspark",
+    NEVER_CANCELLED,
+    undefined,
+    "user",
+    setup,
+  );
+  await original.dispose();
+  const saved = new Map(store.data);
+  reloading = true;
+  log.length = 0;
+
+  const result = await hcManager(api, store).execute(
+    TARGET,
+    "after reload",
+    "pyspark",
+    NEVER_CANCELLED,
+    undefined,
+    "user",
+    setup,
+  );
+  assert.equal(result.status, "ok");
+  assert.deepEqual(log, ["get hc-1", "get hc-1", "submit repl-hc-1"]);
+  assert.deepEqual(store.data, saved);
+  assert.equal(setups, 1);
+});
+
+test("an empty saved HC response times out without replacing its handle or setup state", async () => {
+  const key = `livy-hc-session/${TARGET.tenantId}/${TARGET.workspaceId}/${TARGET.lakehouseId}`;
+  const store = memoryStore({
+    [key]: "hc-1",
+    [`${key}/setup-state`]: JSON.stringify({
+      sessionId: "hc-1",
+      key: "wheel:sha256-a",
+    }),
+  });
+  const saved = new Map(store.data);
+  const { api } = hcApi({ get: () => undefined });
+  const livy = new LivySessionManager(api, store, {
+    sessionMode: () => "highConcurrency",
+    sessionStartTimeoutMs: 0,
+  });
+
+  await assert.rejects(
+    livy.execute(TARGET, "must not run", "pyspark", NEVER_CANCELLED),
+    (error: unknown) =>
+      error instanceof LivyError &&
+      error.kind === "session-start" &&
+      /Timed out/.test(error.message),
+  );
+  assert.ok(api.calls.every((call) => call.method === "GET"));
+  assert.deepEqual(store.data, saved);
+  assert.equal(livy.hasSession(TARGET), true);
+});
+
+test("a missing or terminal saved HC handle is still replaced", async () => {
+  for (const missing of [true, false]) {
+    let reloading = false;
+    const { api, log } = hcApi({
+      get: (id) =>
+        reloading && id === "hc-1"
+          ? missing
+            ? new FabricApiError("gone", {
+                operation: "call Fabric API",
+                status: 404,
+              })
+            : { id, state: "Failed" }
+          : {
+              id,
+              state: "Idle",
+              sessionId: "livy-1",
+              replId: `repl-${id}`,
+            },
+    });
+    const store = memoryStore();
+    const original = hcManager(api, store);
+    await original.startSession(TARGET, NEVER_CANCELLED);
+    await original.dispose();
+    reloading = true;
+    log.length = 0;
+
+    const result = await hcManager(api, store).execute(
+      TARGET,
+      "after reload",
+      "pyspark",
+      NEVER_CANCELLED,
+    );
+    assert.equal(result.status, "ok");
+    assert.deepEqual(
+      log.map((line) => line.split(" ").slice(0, 2).join(" ")),
+      ["get hc-1", "acquire hc-2", "get hc-2", "submit repl-hc-2"],
+    );
+    assert.deepEqual([...store.data.values()], ["hc-2"]);
+  }
 });
 
 test("a high-concurrency REPL that dies while starting reports Fabric's reason", async () => {
@@ -2679,7 +2875,7 @@ test("a high-concurrency REPL that answers 404 is dropped and re-acquired", asyn
   assert.equal(log.filter((line) => line.startsWith("acquire")).length, 2);
 });
 
-test("high-concurrency tags differ per wheel and carry the Environment conf", async () => {
+test("high-concurrency tags separate fresh setups, match the same wheel and carry the Environment conf", async () => {
   const { api } = hcApi();
   const livy = hcManager(api, memoryStore());
   const withEnvironment = { ...TARGET, environmentId: "env-1" };
@@ -2700,14 +2896,24 @@ test("high-concurrency tags differ per wheel and carry the Environment conf", as
     "user",
     wheel("wheel:a"),
   );
+  await livy.execute(
+    { ...withEnvironment, sessionScope: "file:///repo/Second.Notebook" },
+    "1",
+    "pyspark",
+    NEVER_CANCELLED,
+    undefined,
+    "user",
+    wheel("wheel:a"),
+  );
   const bodies = api.calls
     .filter((call) => call.method === "POST" && /Sessions$/.test(call.path))
     .map(
       (call) =>
         call.body as { sessionTag: string; conf: Record<string, string> },
     );
-  assert.equal(bodies.length, 2);
+  assert.equal(bodies.length, 3);
   assert.notEqual(bodies[0].sessionTag, bodies[1].sessionTag);
+  assert.deepEqual(bodies[1], bodies[2]);
   for (const body of bodies) {
     assert.equal(body.conf["spark.highConcurrency.max"], "10");
     assert.match(body.conf["spark.fabric.environmentDetails"], /env-1/);
