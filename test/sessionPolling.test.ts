@@ -224,9 +224,16 @@ test("activation polls only with matching silent Microsoft access, pauses, and k
     assert.equal(foreground, 0);
     assert.equal(sent, 4);
   }
+  // Signing in again to the same account resumes automatic checks.
+  lookup = async () => session();
+  changed();
+  await drain();
+  assert.equal(sent, 6);
+  assert.equal(foreground, 0);
+  assert.equal(timers.size, 1);
   await refresh();
   assert.equal(foreground, 2);
-  assert.equal(sent, 6);
+  assert.equal(sent, 8);
   assert.equal(timers.size, 1);
   let resume!: () => void;
   lookup = () =>
@@ -240,6 +247,6 @@ test("activation polls only with matching silent Microsoft access, pauses, and k
   changed();
   resume();
   await waiting;
-  assert.equal(sent, 6);
+  assert.equal(sent, 8);
   assert.equal(pane.getChildren()[0].session, undefined);
 });
