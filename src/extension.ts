@@ -588,6 +588,13 @@ export function activate(context: vscode.ExtensionContext): void {
         profile?.accountId ?? profile?.account,
         profile?.tenantId,
       );
+      const legacy = livyManager.clearLegacyLinks();
+      if (legacy.length > 0) {
+        const more = legacy.length > 5 ? ` and ${legacy.length - 5} more` : "";
+        void vscode.window.showInformationMessage(
+          `Cleared Livy session and REPL handle IDs saved without an account by an earlier Fabric Connect version from this workspace: ${legacy.slice(0, 5).join(", ")}${more}. That compute may still be running; check the Fabric monitoring hub.`,
+        );
+      }
       void controller.refreshHostStatus();
       void computeConnection.validateHost(signIn.tenant());
       refreshExplorers();

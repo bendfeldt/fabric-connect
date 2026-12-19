@@ -399,10 +399,12 @@ can't verify your account silently, automatic checks pause. Use **Refresh**
 to check again. Queued and starting sessions aren't ready to join.
 
 The pane isn't a history or a list of all compute on the Lakehouse. It
-excludes batches, finished sessions, sessions without a local link and
-IDs saved by older builds without an account. Use the Fabric monitoring
-hub to inspect work outside this scope, including older sessions that
-may still be running.
+excludes batches, finished sessions and sessions without a local link.
+Session IDs saved by earlier versions have no account, so they could
+belong to someone else; after you sign in they're cleared from this
+workspace once, with a notice listing their IDs. They aren't stopped. Use
+the Fabric monitoring hub to inspect work outside this scope, including
+older sessions that may still be running.
 
 **Join** reconnects the active notebook or file runner to its own compatible
 saved session. It doesn't start compute or run code. Open the original
