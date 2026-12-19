@@ -164,6 +164,59 @@ export function ordinaryDetailLimit(hasPending: boolean): number {
   return DETAIL_LIMIT - (hasPending ? 1 : 0);
 }
 
+export interface JoinInput {
+  readonly stopPending: boolean;
+  readonly current: boolean;
+  /** The active or the other-mode scope already has a local session. */
+  readonly localSession: boolean;
+  /** The row's link for the active scope, if the store still points at it. */
+  readonly active?: SessionLink;
+  /** `active ?? links[0]`. */
+  readonly link: SessionLink;
+  readonly links: readonly SessionLink[];
+  readonly saved: readonly SessionLink[];
+  /** A link is being replaced or local work is queued on the active scope. */
+  readonly localWork: boolean;
+  readonly activity: LinkedSession["activity"];
+  readonly isHighConcurrency?: boolean;
+  readonly remoteModules?: boolean;
+  readonly setupState: boolean;
+}
+
+/** Why a verified row cannot be joined; first matching rule wins. */
+export function joinBlocked(input: JoinInput): string | undefined {
+  const { active, link, links } = input;
+  const shared = link.mode === "highConcurrency";
+  if (input.stopPending) return "Stop pending. Refresh to verify termination.";
+  if (input.current) return "Current";
+  if (input.localSession) return "Stop or release the current session first.";
+  if (!active)
+    return "Open the linked notebook or file host with the original mode and Environment.";
+  if (input.localWork) return "Wait for local work to finish.";
+  if (input.activity !== "Idle" || (shared && active.hcState !== "Idle"))
+    return "Wait for idle compute and REPL.";
+  if (
+    input.isHighConcurrency !== shared ||
+    input.saved.some(
+      (other) =>
+        other.key !== link.key &&
+        other.mode === link.mode &&
+        other.id === link.id,
+    ) ||
+    links.some(
+      (other) =>
+        other.mode !== link.mode ||
+        other.environmentId !== link.environmentId ||
+        (other !== link &&
+          (!shared || other.id === link.id || other.replId === link.replId)),
+    )
+  )
+    return "Session mode or link compatibility could not be verified.";
+  if (input.remoteModules === false || input.setupState)
+    return "Module setup cannot be verified. Use Run to check setup.";
+  return undefined;
+}
+
 interface Verified {
   readonly row: LivySessionSummary;
   readonly links: SessionLink[];
