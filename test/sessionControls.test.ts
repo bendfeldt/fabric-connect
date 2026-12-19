@@ -158,6 +158,7 @@ function setup(backgroundReads = true) {
       { livyId: "batch", state: "InProgress", jobType: "SparkBatch" },
     ],
     fail: "",
+    failure: new Error("remote error") as Error,
     deleteStatus: 200,
     hcRepl: "repl" as string | undefined,
     detailMissing: false,
@@ -194,7 +195,7 @@ function setup(backgroundReads = true) {
         path.endsWith(state.fail) &&
         (options.method === "DELETE" || state.fail === "/livySessions")
       )
-        throw new Error("remote error");
+        throw state.failure;
       const body = path.endsWith("/livySessions")
         ? { value: state.rows }
         : path.includes("/highConcurrencySessions")
@@ -735,8 +736,15 @@ test("pane hides unlinked and non-session rows, confirms sibling shared impact a
   assert.match(String(rows[0].item.description), /Current/);
   assert.equal(rows[1].item.contextValue, "terminate");
   assert.doesNotMatch(String(rows[1].item.tooltip), /other-notebook/);
-  await pane.act("terminate", { ...rows[0] });
+  // A forged argument cannot name a session the pane is not showing.
+  const stale: string[] = [];
+  ui.showWarningMessage = async (message) => (stale.push(message), undefined);
+  await pane.act("terminate", {
+    ...rows[0],
+    session: { ...rows[0].session!, livyId: "forged" },
+  });
   assert.deepEqual(deletes(), []);
+  assert.match(stale.join(), /selection changed/);
   const confirmations: string[] = [];
   ui.showWarningMessage = async (message, options, action) => {
     if (!action) return;
@@ -754,6 +762,53 @@ test("pane hides unlinked and non-session rows, confirms sibling shared impact a
   assert.match(notices.join("\n"), /Stopped or already gone.*session-id/);
   assert.match(notices.join("\n"), /not confirmed.*shared/);
   controller.dispose();
+});
+
+test("a failed Stop names the service cause once", async (t) => {
+  const { controller, manager, state, open, pane } = setup();
+  t.after(() => (pane.dispose(), controller.dispose()));
+  await controller.refreshHostStatus();
+  await manager.startSession(host.target, NEVER_CANCELLED);
+  state.fail = "/sessions/session-id";
+  state.failure = new FabricApiError("Forbidden by workspace policy.", {
+    operation: "stop session",
+    status: 403,
+    remediation: "Ask a workspace admin for access.",
+  });
+  ui.showWarningMessage = async (_, __, action) => action;
+  await pane.act("terminate", (await open())[0]);
+  const error = notices.at(-1)!;
+  assert.match(error, /Cause: Forbidden by workspace policy\. Check access/);
+  assert.doesNotMatch(error, /Next step|workspace admin/);
+});
+
+test("a row rebuilt by a refresh still acts; a vanished row reads as stale and sends nothing", async (t) => {
+  const { controller, manager, state, deletes, open, pane } = setup();
+  t.after(() => (pane.dispose(), controller.dispose()));
+  await controller.refreshHostStatus();
+  await manager.startSession(host.target, NEVER_CANCELLED);
+  const warnings: string[] = [];
+  ui.showWarningMessage = async (message, _, action) => {
+    warnings.push(message);
+    return action === "Stop" ? action : undefined;
+  };
+  const [row] = await open();
+  await pane.refresh();
+  assert.notEqual(pane.getChildren()[0], row);
+  await pane.act("terminate", row);
+  assert.deepEqual(warnings, [
+    "Stop this Livy session and interrupt running work?",
+  ]);
+  const stopped = deletes();
+  assert.equal(stopped.length, 1, "the refreshed row is stopped");
+  state.rows = state.rows.filter((entry) => entry.livyId !== "session-id");
+  await pane.refresh();
+  warnings.length = 0;
+  await pane.act("terminate", row);
+  assert.deepEqual(deletes(), stopped);
+  assert.deepEqual(warnings, [
+    "The active host or session selection changed. Refresh Sessions and select again.",
+  ]);
 });
 
 test("cancelling unknown-sharing warning, changing hosts or stale remote state never deletes", async () => {

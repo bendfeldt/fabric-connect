@@ -358,30 +358,37 @@ export class SessionsView
     action: "join" | "terminate" | "release",
     node?: Node,
   ): Promise<void> {
-    const context = this.current();
     if (
       this.acting ||
       !this.visible ||
-      !context ||
-      context !== this.display ||
       !node?.session ||
-      !this.roots.includes(node) ||
       !node.item.contextValue?.split(" ").includes(action)
     )
       return;
+    const { livyId } = node.session;
+    // Polls rebuild every node, so act on the row shown now for the same session.
+    const shown = () =>
+      this.roots.find(
+        (row) =>
+          row.session?.livyId === livyId &&
+          row.item.contextValue?.split(" ").includes(action),
+      )?.session;
+    const context = this.current();
+    if (!context || context !== this.display || !shown())
+      return this.controls.stale();
     this.acting = true;
     clearTimeout(this.timer);
     ++this.revision;
     try {
       await this.running;
-      if (
-        !this.visible ||
-        this.current() !== context ||
-        !this.roots.includes(node)
-      )
-        return;
-      if (action === "release") await this.controls.stop(context.version);
-      else await this.controls[action](context, node.session);
+      if (!this.visible) return;
+      const session = shown();
+      if (this.current() !== context || !session) return this.controls.stale();
+      // Release re-resolves the local handle; it must still be the row shown.
+      if (action === "release") {
+        if (session.hcId !== context.session.hcId) return this.controls.stale();
+        await this.controls.stop(context.version);
+      } else await this.controls[action](context, session);
     } finally {
       this.acting = false;
       await this.refresh(false);
