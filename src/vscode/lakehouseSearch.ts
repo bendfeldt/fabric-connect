@@ -53,6 +53,13 @@ function validatePage(body: unknown): void {
 
 export class LakehouseSearch {
   private readonly pending = new Set<Promise<unknown>>();
+  // Keyed by tenant; account changes clear it via signIn.onDidChange ->
+  // LakehousesView.identityChanged() -> clearFilter() -> clear().
+  private sweep?: {
+    tenantId: string;
+    directory: WorkspaceDirectory;
+    lists: Map<string, NamedItem[] | null>;
+  };
 
   constructor(private readonly api: IFabricApiClient) {}
 
@@ -77,7 +84,34 @@ export class LakehouseSearch {
     }
   }
 
-  run(tenantId: string, query: string, obsolete: () => boolean) {
+  /** Forget the last sweep; the next query re-reads every workspace. */
+  clear(): void {
+    this.sweep = undefined;
+  }
+
+  /** Later queries filter the last complete sweep in memory until clear(). */
+  async run(tenantId: string, query: string, obsolete: () => boolean) {
+    const sweep =
+      this.sweep?.tenantId === tenantId
+        ? this.sweep
+        : await this.readAll(tenantId, obsolete);
+    if (!sweep || obsolete()) return;
+    const { directory, lists } = sweep;
+    const filter: LakehouseFilter = { query, matches: new Map(), failed: [] };
+    const needle = query.toLowerCase();
+    const matches = (item: NamedItem) =>
+      item.displayName.toLowerCase().includes(needle);
+    for (const workspace of directory.workspaces) {
+      const all = matches(workspace);
+      const items = lists.get(workspace.id);
+      if (!items) filter.failed.push(workspace.displayName);
+      const children = all ? (items ?? null) : (items ?? []).filter(matches);
+      if (all || children?.length) filter.matches.set(workspace.id, children);
+    }
+    return { directory, filter };
+  }
+
+  private readAll(tenantId: string, obsolete: () => boolean) {
     return vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
@@ -96,29 +130,19 @@ export class LakehouseSearch {
         );
         if (!directory || cancelled()) return;
         const { workspaces } = directory;
-        const filter: LakehouseFilter = {
-          query,
-          matches: new Map(),
-          failed: [],
-        };
-        const needle = query.toLowerCase();
-        const matches = (item: NamedItem) =>
-          item.displayName.toLowerCase().includes(needle);
+        // null: listing failed; kept until clear() so "Refresh to retry" holds.
+        const lists = new Map<string, NamedItem[] | null>();
         const remaining = workspaces.values();
         let completed = 0;
         async function worker() {
           for (const workspace of remaining) {
             if (cancelled()) return;
-            const all = matches(workspace);
-            try {
-              const items = await listLakehouses(api, tenantId, workspace.id);
-              const children = all ? items : items.filter(matches);
-              if (all || children.length)
-                filter.matches.set(workspace.id, children);
-            } catch {
-              filter.failed.push(workspace.displayName);
-              if (all) filter.matches.set(workspace.id, null);
-            }
+            lists.set(
+              workspace.id,
+              await listLakehouses(api, tenantId, workspace.id).catch(
+                () => null,
+              ),
+            );
             if (!cancelled())
               progress.report({
                 message: `${++completed} of ${workspaces.length} workspaces`,
@@ -127,7 +151,9 @@ export class LakehouseSearch {
           }
         }
         await Promise.all(Array.from({ length: MAX_READS }, worker));
-        if (!cancelled()) return { directory, filter };
+        // A cancelled sweep is partial: never cache it.
+        if (cancelled()) return;
+        return (this.sweep = { tenantId, directory, lists });
       },
     );
   }
