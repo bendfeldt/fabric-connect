@@ -394,6 +394,67 @@ test("Lakehouses reports incomplete coverage and refresh retries an active filte
   );
 });
 
+test("A new Lakehouse query filters the last sweep without new requests until Refresh", () => {
+  runConsumer(
+    discovery +
+      `
+    await search("Store");
+    const reads = calls.length;
+    await search("logs");
+    assert.equal(calls.length, reads);
+    const roots = await view.getChildren();
+    assert.equal(groups(roots).length, workspaces.length);
+    const [first] = groups(roots);
+    assert.deepEqual((await view.getChildren(first)).map(n => n.lakehouse.name), ["Logs"]);
+    await view.recheck();
+    assert.equal(calls.filter(p => p.endsWith("/lakehouses")).length, 2 * workspaces.length);
+    // A different tenant must not reuse the sweep even without identityChanged().
+    tenant = "other-tenant";
+    await search("Store");
+    assert.equal(calls.filter(p => p.endsWith("/lakehouses")).length, 3 * workspaces.length);
+    // Account change (same tenant) clears it via identityChanged().
+    view.identityChanged();
+    await search("Store");
+    assert.equal(calls.filter(p => p.endsWith("/lakehouses")).length, 4 * workspaces.length);
+  `,
+  );
+});
+
+test("A cancelled Lakehouse sweep leaves nothing for the next query to reuse", () => {
+  runConsumer(
+    discovery +
+      `
+    gate = { started: deferred(), finish: deferred() };
+    const pending = search("Store");
+    await gate.started.promise;
+    const previous = gate;
+    gate = undefined;
+    cancel();
+    previous.finish.resolve();
+    await pending;
+    const lists = () => calls.filter(p => p.endsWith("/lakehouses")).length;
+    const sent = lists();
+    await search("Store");
+    assert.equal(lists(), sent + workspaces.length);
+    assert.deepEqual(names(await view.getChildren()), ["Dev", "Prod", "Test"]);
+  `,
+  );
+});
+
+test("Incomplete Lakehouse results name at most three workspaces", () => {
+  runConsumer(
+    discovery +
+      `
+    const request = api.request;
+    api.request = options => options.path.endsWith("/lakehouses")
+      ? Promise.reject(Error("offline")) : request(options);
+    await search("Store");
+    assert.match(messages(await view.getChildren()),
+      /could not list Lakehouses in Test, Dev, Prod and 3 more\\. Refresh/);
+  `,
+  );
+});
+
 test("A matching workspace with unavailable Lakehouses remains pinnable with retry", () => {
   runConsumer(
     discovery +
@@ -425,9 +486,12 @@ test("Malformed Lakehouse search pages cannot yield definitive no matches", () =
     const request = api.request;
     for (const body of [undefined, {}, { value: "bad" }, { value: [{ id: "x" }] },
       { value: [{ displayName: "Expected" }] }, { value: [], continuationToken: 1 }]) {
+      let sent = false;
       api.request = options => options.path === "/workspaces/id-Dev/lakehouses"
-        ? Promise.resolve({ body }) : request(options);
+        ? (sent = true, Promise.resolve({ body })) : request(options);
+      view.clearFilter();
       await search("Expected");
+      assert.ok(sent);
       const result = messages(await view.getChildren());
       assert.match(result, /incomplete.*Dev.*refresh/i);
       assert.doesNotMatch(result, /no matches/i);
@@ -436,6 +500,9 @@ test("Malformed Lakehouse search pages cannot yield definitive no matches", () =
       ? Promise.resolve({ body: { value: [], continuationToken: "more" } })
       : options.path.startsWith("/workspaces?")
         ? Promise.resolve({ body: {} }) : request(options);
+    // Drop only the cached sweep so the query re-lists workspaces while the
+    // previous incomplete filter stays visible.
+    view.search.clear();
     await assert.rejects(search("missing"), /workspace/i);
     assert.match(messages(await view.getChildren()), /incomplete/i);
   `,

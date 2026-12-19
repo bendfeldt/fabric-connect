@@ -195,6 +195,7 @@ export class LakehousesView
     this.listingVersion++;
     this.activeFilter = undefined;
     this.directory = undefined;
+    this.search.clear();
     this.refresh();
   }
 
@@ -232,6 +233,7 @@ export class LakehousesView
     const obsolete = () => generation !== this.generation;
     const tenantId = await this.tenant();
     if (!tenantId || obsolete()) return;
+    if (recheck) this.search.clear();
     const result = await this.search.run(tenantId, query, obsolete);
     if (!result || tenantId !== (await this.tenant()) || obsolete()) return;
     this.listingVersion++;
@@ -418,9 +420,13 @@ export class LakehousesView
           },
         });
         if (filter.failed.length) {
+          const more = filter.failed.length - 3;
+          const failed =
+            filter.failed.slice(0, 3).join(", ") +
+            (more > 0 ? ` and ${more} more` : "");
           nodes.push({
             kind: "message",
-            label: `Incomplete results: could not list Lakehouses in ${filter.failed.join(", ")}. Refresh to retry.`,
+            label: `Incomplete results: could not list Lakehouses in ${failed}. Refresh to retry.`,
             command: {
               title: "Refresh",
               command: "fabric-connect.lakehouses.refresh",
@@ -526,7 +532,8 @@ export class LakehousesView
         (attachments?.known ?? []).map((k) => k.id.toLowerCase()),
       );
       const defaultId = attachments?.defaultLakehouse?.id.toLowerCase();
-      return lakehouses
+      // Copy: filter matches share arrays with LakehouseSearch's cached sweep.
+      return [...lakehouses]
         .sort((a, b) => a.displayName.localeCompare(b.displayName))
         .map((lh) => ({
           kind: "lakehouse",

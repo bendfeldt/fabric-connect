@@ -204,8 +204,11 @@ notebook selected in **Repo** (named in the view title):
 - Use the filter button and press **Enter** to search workspace and
   Lakehouse names, including workspaces you haven't expanded. For example,
   `Store` finds matching Lakehouses across environments. A matching workspace
-  shows all its Lakehouses. Search ignores case. Clear the filter to browse
-  everything again. Notebook attachments stay visible throughout.
+  shows all its Lakehouses. Search ignores case. A new search reuses the
+  last listing, including workspaces that could not be listed; the view's
+  refresh button, clearing the filter or a sign-in change reads Fabric
+  again. Clear the filter to browse everything again.
+  Notebook attachments stay visible throughout.
 - Hover over a workspace and choose **Pin Workspace**. The same button
   changes to **Unpin Workspace**. You can also right-click the workspace.
   Pins appear below attachments but above other matching workspaces.
