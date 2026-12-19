@@ -318,6 +318,20 @@ versions ask you to type a tenant GUID instead.
 - [ ] Add a failing cell (`1/0`) between two cells, then **Run All**.
       **Expect:** it stops at the failing cell; the next cell does not run.
       Remove the failing cell before continuing.
+- [ ] In **Lakehouses**, search for a name shared by two Lakehouses in
+      unopened workspaces. **Expect:** both matches under their respective
+      workspaces. Search for a workspace name instead and verify all its
+      Lakehouses appear. Clear the filter. Attachments must stay visible.
+- [ ] With multiple workspaces matching a filter, hover over the last one
+      and click **Pin Workspace**. **Expect:** it moves below attachments
+      and above unpinned workspaces. Hover again: only **Unpin Workspace**
+      appears. Click it to restore alphabetical order and **Pin Workspace**.
+      Repeat after clearing the filter. Neither action should appear on
+      attachments, Lakehouses or files.
+- [ ] Right-click a workspace to pin it, then open another repo in the same
+      profile and tenant. **Expect:** the pin appears above unpinned workspaces.
+      Right-click to unpin it and verify alphabetical order returns. Neither
+      operation should change notebook metadata or the execution host.
 - [ ] Edit a cell without saving; Lakehouses view → **+** on a Lakehouse.
       **Expect:** _…has unsaved changes in the text editor… Save the file_.
       Save and retry. **Expect:** attached; the text shows the new `# META`

@@ -201,6 +201,16 @@ notebook selected in **Repo** (named in the view title):
 - One group per **accessible workspace**, each listing its
   Lakehouses when expanded; attached ones are checked. Signed out: a
   **Sign In** link instead of a list.
+- Use the filter button and press **Enter** to search workspace and
+  Lakehouse names, including workspaces you haven't expanded. For example,
+  `Store` finds matching Lakehouses across environments. A matching workspace
+  shows all its Lakehouses. Search ignores case. Clear the filter to browse
+  everything again. Notebook attachments stay visible throughout.
+- Hover over a workspace and choose **Pin Workspace**. The same button
+  changes to **Unpin Workspace**. You can also right-click the workspace.
+  Pins appear below attachments but above other matching workspaces.
+  They follow you across repos in the same VS Code profile and tenant.
+  Neither filtering nor pinning changes the notebook default or execution host.
 - Inline buttons: **Attach to Notebook** (+), **Set as Default Lakehouse**
   (link, only on Lakehouses known to exist in Fabric) and **Detach from
   Notebook** (×). Several Lakehouses can be

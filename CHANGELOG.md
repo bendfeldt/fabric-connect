@@ -6,6 +6,11 @@ workflow; each GitHub Release carries the matching `.vsix`.
 
 ## Unreleased
 
+- **Lakehouses** — search workspace and Lakehouse names across accessible
+  workspaces, including unopened ones. Hover over a workspace or right-click
+  it to pin or unpin it. Pins stay at the top of the workspace list across
+  repos in the same VS Code profile and tenant.
+
 ## 1.6.0 — 2026-12-16
 
 - **Execution host is checked against Fabric** — after sign-in and on a

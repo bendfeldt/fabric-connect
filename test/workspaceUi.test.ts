@@ -285,6 +285,338 @@ test("Lakehouses remain browsable without a selected execution host", () => {
   `);
 });
 
+const discovery = String.raw`
+  const { LakehouseLiveness } = require(sourceRoot + "/vscode/lakehouseLiveness.js");
+  const workspaces = ["Test", "Dev", "Prod", "Other", "Archive", "Stage"].map(
+    displayName => ({ id: "id-" + displayName, displayName })
+  );
+  const stored = new Map(), calls = [], before = JSON.stringify(notebook.metadata);
+  let query, prefill, active = 0, peak = 0, failure, gate, tenant = tenantId, cancel;
+  const state = {
+    get: key => stored.get(key),
+    async update(key, value) {
+      await new Promise(resolve => setImmediate(resolve));
+      if (value === undefined) stored.delete(key);
+      else stored.set(key, value);
+    }
+  };
+  vscode.window.showInputBox = async options => { prefill = options.value; return query; };
+  vscode.window.withProgress = async (options, action) => {
+    assert.equal(options.cancellable, true);
+    const token = { isCancellationRequested: false };
+    cancel = () => { token.isCancellationRequested = true; };
+    return action({ report() {} }, token);
+  };
+  const api = { async request({ path, method }) {
+    assert.equal(method, "GET");
+    calls.push(path);
+    if (path === "/workspaces") return { body: { value: workspaces } };
+    if (path.endsWith("/capacities")) return { body: { value: [] } };
+    const name = path.split("/")[2].slice(3);
+    active++;
+    peak = Math.max(peak, active);
+    try {
+      if (gate) { gate.started.resolve(); await gate.finish.promise; }
+      await new Promise(resolve => setImmediate(resolve));
+      if (name === failure) throw Error("offline");
+      const names = ["Dev", "Prod", "Test"].includes(name) ? ["Store", "Logs"] : ["Logs"];
+      return { body: { value: names.map(displayName => ({ id: name + displayName, displayName })) } };
+    } finally { active--; }
+  } };
+  function create(root = temp) {
+    const current = async () => tenant;
+    const view = new LakehousesView(api, current, new LakehouseBindingStore(root),
+      undefined, undefined, new LakehouseLiveness(api, current), state);
+    view.setTarget(notebookUri);
+    return view;
+  }
+  const view = create();
+  async function search(value) { query = value; await view.filter(); }
+  const groups = nodes => nodes.filter(n => n.kind === "workspace");
+  const names = nodes => groups(nodes).map(n => n.workspace.displayName);
+  const messages = nodes => nodes.filter(n => n.kind === "message").map(n => n.label).join(" ");
+`;
+
+test("Lakehouses searches unopened workspaces, reuses live matches and clears back to lazy browsing", () => {
+  runConsumer(
+    discovery +
+      `
+    await search("  sToR  ");
+    const roots = await view.getChildren();
+    assert.equal(roots[0].kind, "attachedGroup");
+    assert.match(messages(roots), /sToR/);
+    assert.deepEqual(names(roots), ["Dev", "Prod", "Test"]);
+    assert.ok(peak > 0 && peak <= 4);
+    const reads = calls.length;
+    for (const row of groups(roots)) {
+      const children = await view.getChildren(row);
+      assert.deepEqual(children.map(n => n.lakehouse.name), ["Store"]);
+      assert.equal(children[0].lakehouse.workspaceId, row.workspace.id);
+      assert.match(view.getTreeItem(children[0]).contextValue, / live/);
+    }
+    await search(undefined);
+    assert.equal(prefill, "sToR");
+    assert.deepEqual(names(await view.getChildren()), names(roots));
+    assert.equal(calls.length, reads);
+    await search("dev");
+    const [dev] = groups(await view.getChildren());
+    assert.deepEqual((await view.getChildren(dev)).map(n => n.lakehouse.name), ["Logs", "Store"]);
+    await search(".*");
+    assert.match(messages(await view.getChildren()), /no matches/i);
+    const count = calls.filter(p => p.endsWith("/lakehouses")).length;
+    await search(" ");
+    const all = groups(await view.getChildren());
+    assert.equal(all.length, workspaces.length);
+    assert.equal(calls.filter(p => p.endsWith("/lakehouses")).length, count);
+    await view.getChildren(all[0]);
+    assert.equal(calls.filter(p => p.endsWith("/lakehouses")).length, count + 1);
+    assert.equal(JSON.stringify(notebook.metadata), before);
+    assert.equal(stored.size, 0);
+  `,
+  );
+});
+
+test("Lakehouses reports incomplete coverage and refresh retries an active filter", () => {
+  runConsumer(
+    discovery +
+      `
+    failure = "Dev";
+    await search("Store");
+    const roots = await view.getChildren();
+    assert.deepEqual(names(roots), ["Prod", "Test"]);
+    assert.match(messages(roots), /incomplete.*Dev.*refresh/i);
+    await search("missing");
+    assert.doesNotMatch(messages(await view.getChildren()), /no matches/i);
+    failure = undefined;
+    await view.recheck();
+    assert.match(messages(await view.getChildren()), /no matches/i);
+  `,
+  );
+});
+
+test("A matching workspace with unavailable Lakehouses remains pinnable with retry", () => {
+  runConsumer(
+    discovery +
+      `
+    failure = "Dev";
+    await search("dev");
+    const roots = await view.getChildren();
+    assert.deepEqual(names(roots), ["Dev"]);
+    const [dev] = groups(roots);
+    const reads = calls.length;
+    await view.setPinned(dev, true);
+    assert.equal(groups(await view.getChildren())[0].pinned, true);
+    const children = await view.getChildren(dev);
+    assert.match(messages(children), /could not list.*Dev.*refresh/i);
+    assert.equal(children[0].command.command, "fabric-connect.lakehouses.refresh");
+    assert.equal(calls.length, reads);
+    failure = undefined;
+    await view.recheck();
+    const [retry] = groups(await view.getChildren());
+    assert.equal((await view.getChildren(retry)).length, 2);
+  `,
+  );
+});
+
+test("Malformed Lakehouse search pages cannot yield definitive no matches", () => {
+  runConsumer(
+    discovery +
+      `
+    const request = api.request;
+    for (const body of [undefined, {}, { value: "bad" }, { value: [{ id: "x" }] },
+      { value: [{ displayName: "Expected" }] }, { value: [], continuationToken: 1 }]) {
+      api.request = options => options.path === "/workspaces/id-Dev/lakehouses"
+        ? Promise.resolve({ body }) : request(options);
+      await search("Expected");
+      const result = messages(await view.getChildren());
+      assert.match(result, /incomplete.*Dev.*refresh/i);
+      assert.doesNotMatch(result, /no matches/i);
+    }
+    api.request = options => options.path === "/workspaces"
+      ? Promise.resolve({ body: { value: [], continuationToken: "more" } })
+      : options.path.startsWith("/workspaces?")
+        ? Promise.resolve({ body: {} }) : request(options);
+    await assert.rejects(search("missing"), /workspace/i);
+    assert.match(messages(await view.getChildren()), /incomplete/i);
+  `,
+  );
+});
+
+test("Concurrent profile pin writes from different repos preserve both workspaces", () => {
+  runConsumer(
+    discovery +
+      `
+    const second = create(path.join(temp, "other"));
+    const test = groups(await view.getChildren()).find(n => n.workspace.displayName === "Test");
+    const prod = groups(await second.getChildren()).find(n => n.workspace.displayName === "Prod");
+    await Promise.all([view.setPinned(test, true), second.setPinned(prod, true)]);
+    assert.deepEqual(names(await create().getChildren()).slice(0, 2), ["Prod", "Test"]);
+    assert.equal(stored.size, 2);
+    await second.setPinned(prod, false);
+    assert.deepEqual(names(await view.getChildren()).slice(0, 2), ["Test", "Archive"]);
+    assert.equal(stored.size, 1);
+  `,
+  );
+});
+
+test("Two open repos render the latest profile pins after independent writes", () => {
+  runConsumer(
+    discovery +
+      `
+    const second = create(path.join(temp, "other"));
+    const original = groups(await view.getChildren());
+    const other = groups(await second.getChildren());
+    await view.setPinned(original.find(n => n.workspace.displayName === "Test"), true);
+    await second.setPinned(other.find(n => n.workspace.displayName === "Prod"), true);
+    assert.deepEqual(names(await create().getChildren()).slice(0, 2), ["Prod", "Test"]);
+    assert.deepEqual(names(await view.getChildren()).slice(0, 2), ["Prod", "Test"]);
+    await view.setPinned(original.find(n => n.workspace.displayName === "Test"), false);
+    assert.deepEqual(names(await second.getChildren()).slice(0, 2), ["Prod", "Archive"]);
+  `,
+  );
+});
+
+test("Lakehouses preserves attachment liveness when filtering and keeps overlapping pins", () => {
+  runConsumer(
+    discovery +
+      `
+    notebook.metadata.fabricRoot.metadata.dependencies = {
+      lakehouse: { known_lakehouses: [{ id: "DevStore" }] }
+    };
+    async function attachment() {
+      const [group] = await view.getChildren();
+      assert.equal(group.kind, "attachedGroup");
+      const [store] = await view.getChildren(group);
+      assert.equal(store.lakehouse.id, "DevStore");
+      return view.getTreeItem(store).contextValue;
+    }
+    assert.equal(await attachment(), "fabricLakehouse attached");
+    const rows = groups(await view.getChildren());
+    await view.getChildren(rows.find(n => n.workspace.displayName === "Dev"));
+    assert.equal(await attachment(), "fabricLakehouse attached live");
+    await search("Logs");
+    assert.equal(await attachment(), "fabricLakehouse attached live");
+    const [test, prod] = groups(await view.getChildren()).reverse().filter(n => ["Test", "Prod"].includes(n.workspace.displayName));
+    await Promise.all([view.setPinned(test, true), view.setPinned(prod, true)]);
+    assert.deepEqual(names(await view.getChildren()).slice(0, 2), ["Prod", "Test"]);
+    assert.deepEqual(names(await create().getChildren()).slice(0, 2), ["Prod", "Test"]);
+  `,
+  );
+});
+
+test("Lakehouses ignores cancelled, replaced, cleared and previous identity results", () => {
+  runConsumer(
+    discovery +
+      `
+    for (const action of ["cancel", "replace", "clear", "identity"]) {
+      view.clearFilter();
+      gate = { started: deferred(), finish: deferred() };
+      const pending = search("Store");
+      await gate.started.promise;
+      const previous = gate;
+      gate = undefined;
+      if (action === "cancel") cancel();
+      const replacement = action === "replace" ? search("Archive") : undefined;
+      await new Promise(resolve => setImmediate(resolve));
+      if (action === "clear") view.clearFilter();
+      if (action === "identity") view.identityChanged();
+      previous.finish.resolve();
+      await pending;
+      await replacement;
+      const roots = await view.getChildren();
+      assert.doesNotMatch(messages(roots), /Store/);
+      if (action === "replace") assert.deepEqual(names(roots), ["Archive"]);
+      else assert.equal(groups(roots).length, workspaces.length);
+      assert.equal(view.nameOf("DevStore"), undefined);
+    }
+  `,
+  );
+});
+
+test("Cancelling a Lakehouse filter does not discard a pending lazy expansion", () => {
+  runConsumer(
+    discovery +
+      `
+    const [row] = groups(await view.getChildren());
+    gate = { started: deferred(), finish: deferred() };
+    const expansion = view.getChildren(row);
+    await gate.started.promise;
+    const pending = search("Store");
+    await new Promise(resolve => setImmediate(resolve));
+    cancel();
+    gate.finish.resolve();
+    await pending;
+    assert.deepEqual((await expansion).map(n => n.lakehouse.name), ["Logs"]);
+  `,
+  );
+});
+
+test("Workspace pin toggles switch the hover context and restore order with and without a filter", () => {
+  runConsumer(
+    discovery +
+      `
+    for (const filter of ["Store", ""]) {
+      await search(filter);
+      const roots = await view.getChildren();
+      const order = names(roots);
+      const test = groups(roots).at(-1);
+      assert.equal(test.workspace.displayName, "Test");
+      assert.equal(view.getTreeItem(test).contextValue, "fabricLakehousesWorkspace");
+      await view.setPinned(test, true);
+      const pinned = await view.getChildren();
+      assert.equal(pinned[0].kind, "attachedGroup");
+      assert.deepEqual(names(pinned), ["Test", ...order.slice(0, -1)]);
+      const first = groups(pinned)[0];
+      assert.equal(view.getTreeItem(first).contextValue, "fabricLakehousesPinnedWorkspace");
+      await view.setPinned(first, false);
+      const restored = await view.getChildren();
+      assert.deepEqual(names(restored), order);
+      assert.equal(view.getTreeItem(groups(restored).at(-1)).contextValue, "fabricLakehousesWorkspace");
+    }
+  `,
+  );
+});
+
+test("Lakehouse pins only reorder accessible rows and persist by tenant across repos", () => {
+  runConsumer(
+    discovery +
+      `
+    await search("Store");
+    const test = groups(await view.getChildren()).at(-1);
+    const reads = calls.length;
+    assert.equal(view.getTreeItem(test).contextValue, "fabricLakehousesWorkspace");
+    await view.setPinned(test, true);
+    const roots = await view.getChildren();
+    assert.equal(roots[0].kind, "attachedGroup");
+    assert.deepEqual(names(roots), ["Test", "Dev", "Prod"]);
+    assert.equal(calls.length, reads);
+    assert.deepEqual([...stored], [["lakehouses.pinnedWorkspaces." + tenantId + ".id-test", true]]);
+    const other = create(path.join(temp, "other"));
+    const pinned = groups(await other.getChildren())[0];
+    assert.equal(pinned.workspace.displayName, "Test");
+    const item = other.getTreeItem(pinned);
+    assert.equal(item.contextValue, "fabricLakehousesPinnedWorkspace");
+    assert.match(item.description, /pinned/i);
+    assert.match(item.accessibilityInformation.label, /pinned/i);
+    tenant = legacyCapacityId;
+    other.identityChanged();
+    assert.equal(names(await other.getChildren())[0], "Archive");
+    tenant = tenantId;
+    other.identityChanged();
+    await other.setPinned(groups(await other.getChildren())[0], false);
+    assert.equal(stored.size, 0);
+    assert.equal(names(await other.getChildren())[0], "Archive");
+    await other.setPinned(groups(await other.getChildren()).at(-1), true);
+    workspaces.shift();
+    assert.ok(!names(await create().getChildren()).includes("Test"));
+    state.update = async () => { throw Error("disk full"); };
+    await assert.rejects(other.setPinned(groups(await other.getChildren())[0], false), /pin/i);
+    assert.equal(names(await other.getChildren())[0], "Test");
+    assert.equal(JSON.stringify(notebook.metadata), before);
+  `,
+  );
+});
+
 test("logical Lakehouse binding searches every accessible workspace", () => {
   runConsumer(`
     const otherWorkspaceId = legacyCapacityId;
