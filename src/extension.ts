@@ -584,7 +584,10 @@ export function activate(context: vscode.ExtensionContext): void {
     signIn,
     signIn.onDidChange(() => {
       const profile = signIn.accountSignedIn() ? signIn.current() : undefined;
-      livyManager.identityChanged(profile?.accountId ?? profile?.account);
+      livyManager.identityChanged(
+        profile?.accountId ?? profile?.account,
+        profile?.tenantId,
+      );
       void controller.refreshHostStatus();
       void computeConnection.validateHost(signIn.tenant());
       refreshExplorers();

@@ -1320,6 +1320,60 @@ test("executions on the same session are queued, not raced", async () => {
   ]);
 });
 
+test("re-signing in to the same account and tenant keeps the session and queue", async () => {
+  const events: string[] = [];
+  let statementCounter = 0;
+  const api = scriptedApi([
+    [/POST .*\/sessions$/, () => ({ id: 7, state: "idle" })],
+    [
+      /GET .*\/sessions\/7$/,
+      () => {
+        events.push("check");
+        return { id: 7, state: "idle" };
+      },
+    ],
+    [
+      /POST .*\/statements$/,
+      (options) => {
+        events.push(`start:${(options.body as { code: string }).code}`);
+        return { id: statementCounter++, state: "waiting" };
+      },
+    ],
+    [
+      /GET .*\/statements\/\d+$/,
+      (options) => {
+        const id = options.path.split("/").pop();
+        events.push(`finish:${id}`);
+        return {
+          id: Number(id),
+          state: "available",
+          output: { status: "ok", data: {} },
+        };
+      },
+    ],
+  ]);
+  const livy = manager(api, memoryStore());
+  const run = (code: string) =>
+    livy.execute(TARGET, code, "pyspark", NEVER_CANCELLED);
+  livy.identityChanged("one", TARGET.tenantId);
+  const first = run("first");
+  livy.identityChanged("one", TARGET.tenantId);
+  await Promise.all([first, run("second")]);
+  assert.deepEqual(events, [
+    "check",
+    "start:first",
+    "finish:0",
+    "start:second",
+    "finish:1",
+  ]);
+  events.length = 0;
+  // A tenant switch with the same account drops the in-memory session.
+  livy.identityChanged("one", "other-tenant");
+  livy.identityChanged("one", TARGET.tenantId);
+  await run("third");
+  assert.deepEqual(events, ["check", "start:third", "finish:2"]);
+});
+
 test("cancellation cancels the running statement and reports cancelled", async () => {
   let cancelled = false;
   const token: CancelToken = {
@@ -1758,6 +1812,7 @@ test("catalog verifies only linked Spark activity, distinguishes pending and inc
   });
   manager.identityChanged("one");
   await manager.startSession(TARGET, NEVER_CANCELLED);
+  manager.identityChanged(undefined); // sign out and in: forget in-memory state
   manager.identityChanged("one");
   const [key] = store.data.keys();
   rows

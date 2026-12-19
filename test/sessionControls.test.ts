@@ -465,6 +465,7 @@ test("queued HC links need exact IDs but not a ready REPL, and cannot be joined"
   state.mode = "highConcurrency";
   await controller.refreshHostStatus();
   await manager.startSession(host.target, NEVER_CANCELLED);
+  manager.identityChanged(undefined); // sign out and in: forget in-memory state
   manager.identityChanged("one");
   state.rows[1].state = "NotStarted";
   state.hcRepl = undefined;
@@ -765,6 +766,7 @@ test("Join requires confirmation; a changed HC mapping cannot be released", asyn
   state.mode = "highConcurrency";
   await controller.refreshHostStatus();
   await manager.startSession(host.target, NEVER_CANCELLED);
+  manager.identityChanged(undefined); // sign out and in: forget in-memory state
   manager.identityChanged("one");
   state.calls = [];
   const [row] = await open();

@@ -246,7 +246,9 @@ export class LivySessionManager implements ILivySessionManager {
     pendingOffset: number;
   };
   private accountKey?: string;
+  private tenantId?: string;
   private identity = 0;
+  private signIns = 0;
   private readonly selections = new WeakMap<
     LinkedSession,
     {
@@ -314,8 +316,9 @@ export class LivySessionManager implements ILivySessionManager {
     return this.options.pollingClient !== undefined;
   }
 
+  /** Changes on every sign-in event, so paused polling can resume. */
   get accountRevision(): number {
-    return this.identity;
+    return this.signIns;
   }
 
   matchesAccount(id: string): boolean {
@@ -344,11 +347,17 @@ export class LivySessionManager implements ILivySessionManager {
   }
 
   /** Bind saved handles to an account without storing its sign-in name. */
-  identityChanged(account: string | undefined): void {
-    this.accountKey = !account?.trim()
+  identityChanged(account: string | undefined, tenantId?: string): void {
+    this.signIns++;
+    const accountKey = !account?.trim()
       ? undefined
       : createHash("sha256").update(account).digest("hex");
-    this.resetSessions();
+    // Re-saving the same sign-in must keep queues and in-flight HC acquires.
+    if (accountKey !== this.accountKey || tenantId !== this.tenantId) {
+      this.accountKey = accountKey;
+      this.tenantId = tenantId;
+      this.resetSessions();
+    }
     this.changed();
   }
 
