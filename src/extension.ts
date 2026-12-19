@@ -300,6 +300,7 @@ export function activate(context: vscode.ExtensionContext): void {
     attachmentSources,
     oneLake,
     liveness,
+    context.globalState,
   );
   const lakehousesTree = vscode.window.createTreeView(
     "fabricConnect.lakehouses",
@@ -448,8 +449,21 @@ export function activate(context: vscode.ExtensionContext): void {
         lakehousesView.setTarget(node.notebook);
       }
     }),
+    vscode.commands.registerCommand("fabric-connect.lakehouses.filter", () =>
+      runReportingErrors(() => lakehousesView.filter()),
+    ),
+    vscode.commands.registerCommand(
+      "fabric-connect.lakehouses.clearFilter",
+      () => lakehousesView.clearFilter(),
+    ),
+    vscode.commands.registerCommand("fabric-connect.lakehouses.pin", (node) =>
+      runReportingErrors(() => lakehousesView.setPinned(node, true)),
+    ),
+    vscode.commands.registerCommand("fabric-connect.lakehouses.unpin", (node) =>
+      runReportingErrors(() => lakehousesView.setPinned(node, false)),
+    ),
     vscode.commands.registerCommand("fabric-connect.lakehouses.refresh", () =>
-      lakehousesView.recheck(),
+      runReportingErrors(() => lakehousesView.recheck()),
     ),
     vscode.commands.registerCommand(
       "fabric-connect.lakehouses.attach",
@@ -514,7 +528,7 @@ export function activate(context: vscode.ExtensionContext): void {
       refreshExplorers();
       configurationView.refresh();
       // Lakehouse checks belong to the previous tenant or sign-in.
-      lakehousesView.recheck();
+      lakehousesView.identityChanged();
       repoView.refresh();
     }),
     // Hovering a GUID anywhere names the Fabric item, workspace or capacity

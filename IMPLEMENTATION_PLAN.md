@@ -10,6 +10,17 @@ includes them.
 
 ## Implemented
 
+- **Lakehouses discovery (#51):** submitted filters search workspace and
+  Lakehouse names across accessible workspaces with up to four concurrent
+  reads. Incomplete results offer a refresh. Profile-local pins are scoped
+  by tenant across repos, below notebook attachments. All 437 native tests
+  passed before the hover follow-up. Pin and Unpin now appear on hover
+  as well as by right-click. Manifest tests reproduced the missing inline
+  action; stand-ins cover row order and context with the filter active and
+  cleared. Compilation and both focused suites passed. Next: authorized
+  VS Code/Fabric smoke checks for hover actions,
+  cross-repo pins and unopened workspaces. Session controls (#52) are separate.
+
 - **High-concurrency saved-REPL reuse:** an empty successful check now polls
   the saved HC handle instead of discarding it and acquiring again, preserving
   notebook state and completed wheel setup. Timeout retains the handle/setup

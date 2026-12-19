@@ -395,6 +395,41 @@ test("Lakehouse actions are offered only in the Lakehouses view, never in Repo",
   }
 });
 
+test("Lakehouses filter is in the title and pin actions require workspace rows", () => {
+  for (const [action, context] of [
+    ["filter", ""],
+    ["clearFilter", ""],
+    ["pin", "fabricLakehousesWorkspace"],
+    ["unpin", "fabricLakehousesPinnedWorkspace"],
+  ]) {
+    const command = `fabric-connect.lakehouses.${action}`;
+    const menus = manifest.contributes.menus;
+    const entries = menus[context ? "view/item/context" : "view/title"].filter(
+      (entry) => entry.command === command,
+    );
+    assert.ok(entries.length, command);
+    if (context) {
+      assert.deepEqual(
+        entries.map((entry) => entry.group).sort(),
+        ["1_workspace", "inline"],
+        `${command}: right-click and hover`,
+      );
+    }
+    for (const entry of entries) {
+      assert.equal(
+        entry.when,
+        "view == fabricConnect.lakehouses" +
+          (context ? ` && viewItem == ${context}` : ""),
+      );
+    }
+    assert.ok(
+      menus.commandPalette.some(
+        (e) => e.command === command && e.when === "false",
+      ),
+    );
+  }
+});
+
 test("Bind / Unbind Lakehouse are offered on binding rows of the Lakehouses view only", () => {
   const entries = (manifest.contributes.menus["view/item/context"] ??
     []) as Array<{ command: string; when?: string }>;
@@ -495,7 +530,7 @@ test("Lakehouses view rows browse OneLake with the explorer's table and file act
   }
 });
 
-test("Lakehouse row actions follow attached, default and live state", () => {
+test("Lakehouse row actions follow workspace pin, attached, default and live state", () => {
   const entries = manifest.contributes.menus["view/item/context"].filter((e) =>
     e.command.startsWith("fabric-connect.lakehouses."),
   );
@@ -516,6 +551,36 @@ test("Lakehouse row actions follow attached, default and live state", () => {
         return new RegExp(match[1]).test(viewItem) !== negated;
       })
       .every(Boolean);
+  const hoverPins = (view: string, viewItem: string) =>
+    entries
+      .filter(
+        (e) =>
+          e.group === "inline" &&
+          /^fabric-connect\.lakehouses\.(un)?pin$/.test(e.command) &&
+          evaluate(e.when ?? "", view, viewItem),
+      )
+      .map((e) => e.command);
+  const lakehouses = "fabricConnect.lakehouses";
+  assert.deepEqual(hoverPins(lakehouses, "fabricLakehousesWorkspace"), [
+    "fabric-connect.lakehouses.pin",
+  ]);
+  assert.deepEqual(hoverPins(lakehouses, "fabricLakehousesPinnedWorkspace"), [
+    "fabric-connect.lakehouses.unpin",
+  ]);
+  for (const row of [
+    "",
+    "fabricLakehouse attached live",
+    "fabricLakehouse live",
+    "fabricFile",
+  ]) {
+    assert.deepEqual(hoverPins(lakehouses, row), []);
+  }
+  for (const row of [
+    "fabricLakehousesWorkspace",
+    "fabricLakehousesPinnedWorkspace",
+  ]) {
+    assert.deepEqual(hoverPins("fabricConnect.repo", row), []);
+  }
   const shown = (command: string, viewItem: string) => {
     const actions = entries.filter((e) => e.command === command);
     assert.equal(actions.length, 2, `${command}: inline and context menu`);

@@ -155,6 +155,30 @@
         "category": "Fabric"
       },
       {
+        "command": "fabric-connect.lakehouses.filter",
+        "title": "Filter Lakehouses…",
+        "category": "Fabric",
+        "icon": "$(filter)"
+      },
+      {
+        "command": "fabric-connect.lakehouses.clearFilter",
+        "title": "Clear Filter",
+        "category": "Fabric",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "fabric-connect.lakehouses.pin",
+        "title": "Pin Workspace",
+        "category": "Fabric",
+        "icon": "$(pin)"
+      },
+      {
+        "command": "fabric-connect.lakehouses.unpin",
+        "title": "Unpin Workspace",
+        "category": "Fabric",
+        "icon": "$(pinned)"
+      },
+      {
         "command": "fabric-connect.lakehouses.refresh",
         "title": "Refresh",
         "category": "Fabric",
@@ -474,6 +498,22 @@
           "when": "false"
         },
         {
+          "command": "fabric-connect.lakehouses.filter",
+          "when": "false"
+        },
+        {
+          "command": "fabric-connect.lakehouses.clearFilter",
+          "when": "false"
+        },
+        {
+          "command": "fabric-connect.lakehouses.pin",
+          "when": "false"
+        },
+        {
+          "command": "fabric-connect.lakehouses.unpin",
+          "when": "false"
+        },
+        {
           "command": "fabric-connect.lakehouses.refresh",
           "when": "false"
         },
@@ -534,9 +574,19 @@
           "group": "navigation"
         },
         {
+          "command": "fabric-connect.lakehouses.filter",
+          "when": "view == fabricConnect.lakehouses",
+          "group": "navigation@1"
+        },
+        {
+          "command": "fabric-connect.lakehouses.clearFilter",
+          "when": "view == fabricConnect.lakehouses",
+          "group": "navigation@2"
+        },
+        {
           "command": "fabric-connect.lakehouses.refresh",
           "when": "view == fabricConnect.lakehouses",
-          "group": "navigation"
+          "group": "navigation@3"
         }
       ],
       "view/item/context": [
@@ -629,6 +679,26 @@
           "command": "fabric-connect.repo.editItemMetadata",
           "when": "view == fabricConnect.repo && viewItem =~ /fabricRepoItem/",
           "group": "1_platform@2"
+        },
+        {
+          "command": "fabric-connect.lakehouses.pin",
+          "when": "view == fabricConnect.lakehouses && viewItem == fabricLakehousesWorkspace",
+          "group": "inline"
+        },
+        {
+          "command": "fabric-connect.lakehouses.unpin",
+          "when": "view == fabricConnect.lakehouses && viewItem == fabricLakehousesPinnedWorkspace",
+          "group": "inline"
+        },
+        {
+          "command": "fabric-connect.lakehouses.pin",
+          "when": "view == fabricConnect.lakehouses && viewItem == fabricLakehousesWorkspace",
+          "group": "1_workspace"
+        },
+        {
+          "command": "fabric-connect.lakehouses.unpin",
+          "when": "view == fabricConnect.lakehouses && viewItem == fabricLakehousesPinnedWorkspace",
+          "group": "1_workspace"
         },
         {
           "command": "fabric-connect.lakehouses.attach",

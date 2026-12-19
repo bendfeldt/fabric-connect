@@ -9,8 +9,8 @@
  *   Lakehouses with Attach / Set as Default / Detach. Signed out → a
  *   prompt to sign in instead of a list.
  *
- * Every action edits the notebook file's metadata (and saves it); the
- * extension never creates a Lakehouse (decision D3).
+ * Filtering and pinning only affect browsing. The extension never creates
+ * a Lakehouse (decision D3).
  */
 
 import * as path from "node:path";
@@ -43,6 +43,11 @@ import type { LakehouseBindingStore } from "./lakehouseBindingStore";
 import { isFabricNotebook } from "./notebookSerializer";
 import { activeFabricNotebookUri } from "./activeNotebook";
 import type { LakehouseLiveness } from "./lakehouseLiveness";
+import {
+  LakehouseSearch,
+  type LakehouseFilter,
+  type WorkspaceDirectory,
+} from "./lakehouseSearch";
 import { isNotebookSourcePath } from "./notebookCellLens";
 import { type OneLakeClient, browsableLakehouse } from "../core/oneLakeClient";
 import {
@@ -76,7 +81,12 @@ type Node =
   | UnboundDefaultNode
   | OneLakeNode
   | { kind: "attachedGroup"; attachments: NotebookAttachments }
-  | { kind: "workspace"; workspace: WorkspaceInfo; notebook: vscode.Uri }
+  | {
+      kind: "workspace";
+      workspace: WorkspaceInfo;
+      pinned: boolean;
+      capacity: string;
+    }
   | { kind: "message"; label: string; command?: vscode.Command };
 
 /** Name and workspace of a Lakehouse, as last listed. */
@@ -94,8 +104,13 @@ export class LakehousesView
   private target: vscode.Uri | undefined;
   /** Lakehouse ID (lower case) → name and workspace, from listings. */
   private readonly known = new Map<string, Known>();
-  /** Workspace ID (lower case) → derived capacity display. */
-  private readonly workspaceCapacity = new Map<string, string>();
+  private readonly search: LakehouseSearch;
+  // Starting a search supersedes pending searches but not the visible tree:
+  // a cancelled search must leave any in-flight expansion intact.
+  private generation = 0;
+  private listingVersion = 0;
+  private directory?: WorkspaceDirectory;
+  private activeFilter?: LakehouseFilter;
   /** The last "Attached to this notebook" node shown, to refresh it alone. */
   private attachedGroup: Node | undefined;
   private readonly targetChanged = new vscode.EventEmitter<
@@ -114,7 +129,9 @@ export class LakehousesView
     private readonly oneLake?: OneLakeClient,
     /** Whether Lakehouses exist in Fabric; drives the link icon. */
     private readonly liveness?: LakehouseLiveness,
+    private readonly state?: vscode.Memento,
   ) {
+    this.search = new LakehouseSearch(api);
     this.disposables.push(
       this.targetChanged,
       ...(liveness === undefined
@@ -156,6 +173,8 @@ export class LakehousesView
   }
 
   dispose(): void {
+    this.generation++;
+    this.listingVersion++;
     for (const d of this.disposables) {
       d.dispose();
     }
@@ -165,10 +184,93 @@ export class LakehousesView
     this.changed.fire(undefined);
   }
 
-  /** Refreshes and checks again which Lakehouses exist (the refresh button). */
-  recheck(): void {
+  identityChanged(): void {
+    this.known.clear();
     this.liveness?.clear();
+    this.clearFilter();
+  }
+
+  clearFilter(): void {
+    this.generation++;
+    this.listingVersion++;
+    this.activeFilter = undefined;
+    this.directory = undefined;
     this.refresh();
+  }
+
+  async recheck(): Promise<void> {
+    if (this.activeFilter) {
+      await this.searchFor(this.activeFilter.query, true);
+    } else {
+      this.liveness?.clear();
+      this.clearFilter();
+    }
+  }
+
+  async filter(): Promise<void> {
+    const generation = this.generation;
+    if (!this.target || !(await this.tenant())) {
+      void vscode.window.showInformationMessage(
+        "Open a Fabric notebook and sign in to filter Lakehouses.",
+      );
+      return;
+    }
+    const input = await vscode.window.showInputBox({
+      title: "Filter Lakehouses",
+      prompt:
+        "Enter part of a workspace or Lakehouse name. Leave blank to clear.",
+      value: this.activeFilter?.query ?? "",
+    });
+    if (generation !== this.generation || input === undefined) return;
+    const query = input.trim();
+    if (query) await this.searchFor(query);
+    else this.clearFilter();
+  }
+
+  private async searchFor(query: string, recheck = false): Promise<void> {
+    const generation = ++this.generation;
+    const obsolete = () => generation !== this.generation;
+    const tenantId = await this.tenant();
+    if (!tenantId || obsolete()) return;
+    const result = await this.search.run(tenantId, query, obsolete);
+    if (!result || tenantId !== (await this.tenant()) || obsolete()) return;
+    this.listingVersion++;
+    this.directory = result.directory;
+    this.activeFilter = result.filter;
+    if (recheck) this.liveness?.clear();
+    this.refresh();
+  }
+
+  private pinKey(tenantId: string, workspaceId: string): string {
+    // Independent writes from other repo windows must not replace sibling pins.
+    return `lakehouses.pinnedWorkspaces.${tenantId.toLowerCase()}.${workspaceId.toLowerCase()}`;
+  }
+
+  async setPinned(node: Node | undefined, pinned: boolean): Promise<void> {
+    if (node?.kind !== "workspace" || !this.state) return;
+    const tenantId = await this.tenant();
+    if (!tenantId || !this.directory?.workspaces.includes(node.workspace)) {
+      return;
+    }
+    try {
+      await this.state.update(
+        this.pinKey(tenantId, node.workspace.id),
+        pinned ? true : undefined,
+      );
+    } catch (cause) {
+      throw new LakehouseError(
+        "Cannot save workspace pins to VS Code profile storage.",
+        {
+          operation: "save workspace pins",
+          entity: `workspace ${node.workspace.displayName}`,
+          remediation: "Check local storage and try again.",
+          cause,
+        },
+      );
+    }
+    if (this.directory?.workspaces.includes(node.workspace)) {
+      this.refresh();
+    }
   }
 
   /** The notebook the view edits. */
@@ -226,10 +328,19 @@ export class LakehousesView
           node.workspace.displayName,
           vscode.TreeItemCollapsibleState.Collapsed,
         );
-        item.description = this.workspaceCapacity.get(
-          node.workspace.id.toLowerCase(),
+        item.description = node.pinned
+          ? `Pinned · ${node.capacity}`
+          : node.capacity;
+        item.contextValue = node.pinned
+          ? "fabricLakehousesPinnedWorkspace"
+          : "fabricLakehousesWorkspace";
+        item.iconPath = new vscode.ThemeIcon(
+          node.pinned ? "pinned" : "folder-library",
         );
-        item.iconPath = new vscode.ThemeIcon("folder-library");
+        item.tooltip = `${node.workspace.displayName} · ${node.workspace.id}`;
+        item.accessibilityInformation = {
+          label: `${node.workspace.displayName}, ${item.description}`,
+        };
         return item;
       }
       case "lakehouse":
@@ -262,6 +373,7 @@ export class LakehousesView
 
   private async children(node?: Node): Promise<Node[]> {
     const notebook = this.target;
+    const version = this.listingVersion;
     if (node === undefined) {
       if (notebook === undefined) {
         return [
@@ -274,6 +386,8 @@ export class LakehousesView
       const attachments = (await readAttachments(notebook, this.sources)) ?? {
         known: [],
       };
+      if (version !== this.listingVersion || notebook !== this.target)
+        return [];
       const group: Node = { kind: "attachedGroup", attachments };
       this.attachedGroup = group;
       const nodes: Node[] = [group];
@@ -286,17 +400,43 @@ export class LakehousesView
         });
         return nodes;
       }
-      const { capacities, workspaces } = await listUsableCapacities(
-        this.api,
-        tenantId,
-      );
-      for (const workspace of workspaces) {
-        this.workspaceCapacity.set(
-          workspace.id.toLowerCase(),
-          describeWorkspaceCapacity(workspace, capacities),
-        );
-      }
-      if (workspaces.length === 0) {
+      if (version !== this.listingVersion) return [];
+      const directory =
+        this.directory ?? (await listUsableCapacities(this.api, tenantId));
+      if (version !== this.listingVersion || notebook !== this.target)
+        return [];
+      this.directory ??= directory;
+      const { capacities, workspaces } = this.directory;
+      const filter = this.activeFilter;
+      if (filter) {
+        nodes.push({
+          kind: "message",
+          label: `Filter: ${filter.query}`,
+          command: {
+            title: "Filter Lakehouses",
+            command: "fabric-connect.lakehouses.filter",
+          },
+        });
+        if (filter.failed.length) {
+          nodes.push({
+            kind: "message",
+            label: `Incomplete results: could not list Lakehouses in ${filter.failed.join(", ")}. Refresh to retry.`,
+            command: {
+              title: "Refresh",
+              command: "fabric-connect.lakehouses.refresh",
+            },
+          });
+        } else if (!filter.matches.size) {
+          nodes.push({
+            kind: "message",
+            label: "No matches. Clear filter",
+            command: {
+              title: "Clear Filter",
+              command: "fabric-connect.lakehouses.clearFilter",
+            },
+          });
+        }
+      } else if (workspaces.length === 0) {
         nodes.push({
           kind: "message",
           label: "No workspaces you can access in this tenant",
@@ -305,12 +445,20 @@ export class LakehousesView
       return [
         ...nodes,
         ...workspaces
-          .sort((a, b) => a.displayName.localeCompare(b.displayName))
+          .filter((workspace) => !filter || filter.matches.has(workspace.id))
           .map((workspace) => ({
             kind: "workspace" as const,
             workspace,
-            notebook,
-          })),
+            pinned:
+              this.state?.get<boolean>(this.pinKey(tenantId, workspace.id)) ===
+              true,
+            capacity: describeWorkspaceCapacity(workspace, capacities),
+          }))
+          .sort(
+            (a, b) =>
+              Number(b.pinned) - Number(a.pinned) ||
+              a.workspace.displayName.localeCompare(b.workspace.displayName),
+          ),
       ];
     }
     if (notebook === undefined) {
@@ -340,13 +488,36 @@ export class LakehousesView
     }
     if (node.kind === "workspace") {
       const tenantId = await this.tenant();
-      if (tenantId === undefined) {
+      if (
+        tenantId === undefined ||
+        !this.directory?.workspaces.includes(node.workspace)
+      ) {
         return [];
       }
+      const matches = this.activeFilter?.matches.get(node.workspace.id);
+      if (matches === null) {
+        return [
+          {
+            kind: "message",
+            label: `Could not list Lakehouses in ${node.workspace.displayName}. Refresh to retry.`,
+            command: {
+              title: "Refresh",
+              command: "fabric-connect.lakehouses.refresh",
+            },
+          },
+        ];
+      }
       const [lakehouses, attachments] = await Promise.all([
-        listLakehouses(this.api, tenantId, node.workspace.id),
+        matches ?? listLakehouses(this.api, tenantId, node.workspace.id),
         readAttachments(notebook, this.sources),
       ]);
+      if (
+        version !== this.listingVersion ||
+        notebook !== this.target ||
+        !this.directory?.workspaces.includes(node.workspace)
+      ) {
+        return [];
+      }
       this.remember(lakehouses, node.workspace.id);
       if (lakehouses.length === 0) {
         return [{ kind: "message", label: "No Lakehouses in this workspace" }];
