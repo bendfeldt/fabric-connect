@@ -10,6 +10,21 @@ includes them.
 
 ## Implemented
 
+- **feat/filters audit follow-ups:** a Ponytail review and an Engineering
+  Auditor audit of the feat/filters branch found eight issues; each fix was
+  implemented and checked by a separate verifier before commit. A same
+  account and tenant sign-in no longer resets in-flight session state
+  (AUD-004). Stop and Release offer an Anyway option when the host listing
+  cannot verify the tracked handle (AUD-003). Session IDs saved without an
+  account are cleared once after sign-in with a notice, never adopted or
+  stopped (AUD-002). Session action errors name their cause, and clicks on
+  rows that vanished warn as stale (AUD-007). Lakehouse filter queries reuse
+  the last complete sweep per tenant (AUD-006). Join eligibility is a pure,
+  unit-tested `joinBlocked` (AUD-008). The branch history was split into
+  one commit per feature (AUD-001). All 488 native tests passed. Not
+  verified live: Stop/Release Anyway against Fabric, the legacy notice in a
+  real VS Code host, and filter reuse on a large tenant.
+
 - **Session visibility and controls (#52):** Configuration's Session mode
   starts expanded. Its details and the clickable session status share
   local observations. The Sessions pane checks account-linked sessions on
@@ -285,6 +300,10 @@ smoke step (docs/testing.md) was not run.
   assigning the reported latency/Variable Library failure to the extension,
   Fabric service or caller. Do not plan a performance or compatibility remedy
   from the diagnostic hint alone.
+- Measure `livySessions` page counts on a busy shared Lakehouse before
+  limiting paging: each Sessions refresh lists the Lakehouse's full Livy
+  history (audit finding AUD-005). Stopping early would weaken duplicate-row
+  checks, so change it only with that evidence.
 - Repair the optional agent runner only as a separately approved feature:
   verification currently follows the executor's commit instruction, failed
   JSON verdicts are not parsed, and `BLOCKED.md` is not checked.
