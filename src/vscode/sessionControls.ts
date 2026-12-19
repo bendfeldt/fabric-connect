@@ -54,6 +54,16 @@ export function stopLabel(session: SessionSnapshot): string | undefined {
     return "Stop Session";
 }
 
+/** The failure's own reason; its remediation is dropped so the notice keeps one next step. */
+function causeText(error: unknown, action: string): string {
+  if (error instanceof StopPendingError)
+    return `Fabric accepted the request; ${action} pending.`;
+  if (!(error instanceof Error)) return "Cause: unknown error.";
+  const cause = error.message.split(" Next step:")[0].trim();
+  if (!cause) return "Cause: Fabric returned no detail.";
+  return `Cause: ${cause}${/[.!?]$/.test(cause) ? "" : "."}`;
+}
+
 /** Commands never take a target from a tree argument or a label. */
 export class SessionControls {
   constructor(
@@ -76,9 +86,9 @@ export class SessionControls {
     return context;
   }
 
-  private stale(): void {
+  stale(): void {
     void vscode.window.showWarningMessage(
-      "The active host or session selection changed. Reopen Show Livy Sessions and select again.",
+      "The active host or session selection changed. Refresh Sessions and select again.",
     );
   }
 
@@ -160,10 +170,7 @@ export class SessionControls {
             : `Stopped or already gone on ${host.label}: ${handle}.`,
         );
       } catch (error) {
-        let cause = "Cause: unknown error.";
-        if (error instanceof StopPendingError)
-          cause = `Fabric accepted the request; ${release ? "release" : "stop"} pending.`;
-        else if (error instanceof Error) cause = `Cause: ${error.message}`;
+        const cause = causeText(error, release ? "release" : "stop");
         const forgotten = this.manager.hasSession(host.target, session.mode)
           ? ""
           : " The local handle was forgotten.";
@@ -206,9 +213,9 @@ export class SessionControls {
       void vscode.window.showInformationMessage(
         `Released REPL handle ${session.hcId} on ${host.label}.`,
       );
-    } catch {
+    } catch (error) {
       void vscode.window.showErrorMessage(
-        `Could not confirm ${label} for ${session.hcId ?? session.livySessionId} on ${host.label}. The REPL may have changed or release may still be pending. Check access and refresh Sessions to verify remote state.`,
+        `Could not confirm ${label} for ${session.hcId ?? session.livySessionId} on ${host.label}. ${causeText(error, "release")} Check access and refresh Sessions to verify remote state.`,
       );
     }
   }
@@ -255,9 +262,9 @@ export class SessionControls {
       void vscode.window.showInformationMessage(
         `Reconnected to ${row.livyId} on ${host.label}.`,
       );
-    } catch {
+    } catch (error) {
       void vscode.window.showErrorMessage(
-        `Could not verify the saved session on ${host.label}. Check the active notebook, account, module setup and idle state, then refresh Sessions. No compute was created.`,
+        `Could not verify the saved session on ${host.label}. ${causeText(error, "join")} Check the active notebook, account, module setup and idle state, then refresh Sessions. No compute was created.`,
       );
     }
   }
@@ -318,7 +325,7 @@ export class SessionControls {
         this.current()?.host === host &&
         !this.manager.hasSession(host.target, local.mode);
       void vscode.window.showErrorMessage(
-        `${local ? "Could not confirm Stop Session" : "Stop not confirmed"} for ${row.livyId} on ${host.label}.${forgotten ? " The local handle was forgotten." : ""} ${error instanceof StopPendingError ? "Fabric accepted the request; stop pending." : "The session may have changed or the request failed."} Check access and refresh Sessions or use Fabric monitoring to verify remote state.`,
+        `${local ? "Could not confirm Stop Session" : "Stop not confirmed"} for ${row.livyId} on ${host.label}.${forgotten ? " The local handle was forgotten." : ""} ${causeText(error, "stop")} Check access and refresh Sessions or use Fabric monitoring to verify remote state.`,
       );
     }
   }
