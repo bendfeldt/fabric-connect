@@ -58,6 +58,44 @@ test("successful request returns parsed body and correlation ID", async () => {
   assert.equal(headers.Authorization, "Bearer test-token");
 });
 
+test("guarded requests recheck before authorization retries and after deferred authorization", async () => {
+  for (const phase of ["authorization", "backoff"]) {
+    let valid = true;
+    let authorizations = 0;
+    let sends = 0;
+    const client = new FabricApiClient(
+      {
+        async getToken() {
+          authorizations++;
+          await Promise.resolve();
+          if (phase === "authorization") valid = false;
+          return "";
+        },
+      },
+      {
+        fetchFn: async () => {
+          sends++;
+          return jsonResponse(429, {});
+        },
+        sleep: async () => {
+          valid = false;
+        },
+      },
+    );
+    await assert.rejects(
+      client.request({
+        method: "GET",
+        tenantId: TENANT,
+        path: "/workspaces/x",
+        isCurrent: () => valid,
+      }),
+      /changed/,
+    );
+    assert.equal(authorizations, 1);
+    assert.equal(sends, phase === "authorization" ? 0 : 1);
+  }
+});
+
 test("retries 429 and 5xx with backoff, then succeeds", async () => {
   const { client, calls } = makeClient([
     () => jsonResponse(429, {}, { "retry-after": "0" }),

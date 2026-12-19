@@ -426,11 +426,31 @@ versions ask you to type a tenant GUID instead.
 - [ ] **×** on the default. **Expect:** it is detached, no default is left,
       and a message says so. Repo shows the notebook's attachments under
       it and follows each change.
-- [ ] **Fabric: Show Livy Sessions**. **Expect:** your active session.
+- [ ] With a resolved host and a fresh notebook, check **Configuration →
+      Session mode** and the separate session indicator beside the host.
+      **Expect:** expanded details and **No session**. Collapse the row,
+      run a cell, then expand again. **Expect:** refresh preserves collapse,
+      the full ID matches the shortened status ID, and the mode picker only
+      opens via the mode action, not when toggling the row.
+- [ ] Click the session indicator. Compare with **Fabric: Show Livy Sessions**.
+      **Expect:** both open **Sessions**. Expand a row and compare the full
+      ID, state, host and available details with Fabric. Only locally linked
+      live or pending sessions appear, not batches or completed work. Cancel
+      Terminate and confirm the session remains available.
+- [ ] With a disposable notebook session, reload the window and open the
+      original notebook. **Join** the saved ready session and verify its ID
+      and variables survive. Check Fabric for no new compute. Queued or
+      starting sessions and another notebook's REPL must not be joinable.
+- [ ] Check the pane refreshes after 30 seconds while visible, stops
+      refreshing when hidden and follows host changes without showing
+      the previous host's rows. Compare with manual Refresh. If a matching
+      sign-in is unavailable, expect automatic checks to pause without a
+      sign-in prompt.
 - [ ] **Fabric: Restart Livy Session**, then run a cell. **Expect:** a new
       session starts.
 - [ ] **Fabric: Stop Livy Session**. **Expect:** the session stops (also
-      gone from **Show Livy Sessions**).
+      no longer active in **Show Livy Sessions**). Both displays return to
+      **No session**.
 - [ ] With an Environment on the execution host, run a plain `.py` file, close
       every notebook, then stop that session from **Fabric: Show Livy
       Sessions**. **Expect:** the next file run starts a new session without
@@ -452,6 +472,13 @@ versions ask you to type a tenant GUID instead.
       shows only what you changed.
 
 ### High-concurrency reuse between notebooks
+
+- [ ] Only on authorized disposable sessions, verify two notebooks show
+      different REPLs but the same underlying Livy ID before testing a
+      shared stop. Cancel the separate shared-stop warning; both notebooks
+      should still work. Release one REPL and verify the other still works.
+      Re-establish sharing and confirm a shared stop only with explicit
+      approval. Check neither notebook still reports that session as active.
 
 Run only with separate authorization in a disposable test environment. Record
 the installed source build. Use two local notebooks A and B under the same

@@ -10,6 +10,20 @@ includes them.
 
 ## Implemented
 
+- **Session visibility and controls (#52):** Configuration's Session mode
+  starts expanded. Its details and the clickable session status share
+  local observations. The Sessions pane checks account-linked sessions on
+  the current Lakehouse while visible. Join reconnects only to an existing
+  compatible session. Termination distinguishes REPL release from stopping
+  shared compute. Use Fabric monitoring for older accountless IDs. Silent
+  polling pauses without a matching account. All 477 native tests passed.
+  A later Ponytail and Engineering Auditor review of this branch found
+  follow-up issues; see the entries above for their fixes.
+  Live VS Code, silent refresh,
+  cross-notebook sharing and remote stop behavior still require separately
+  authorized smoke tests. Live timeout extension remains unverified; see
+  `docs/architecture.md`.
+
 - **Lakehouses discovery (#51):** submitted filters search workspace and
   Lakehouse names across accessible workspaces with up to four concurrent
   reads. Incomplete results offer a refresh. Profile-local pins are scoped

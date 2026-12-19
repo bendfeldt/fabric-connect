@@ -121,10 +121,24 @@ export class FabricApiClient implements IFabricApiClient {
             ? ARM_BASE_URL
             : serviceOrigin(service);
     const url = base + options.path;
+    const ensureCurrent = () => {
+      if (options.isCurrent && !options.isCurrent()) {
+        throw new FabricApiError(
+          "The Fabric request context changed before dispatch.",
+          {
+            operation: "call Fabric API",
+            entity: logPath,
+            remediation: "Check the account and selected target, then refresh.",
+          },
+        );
+      }
+    };
 
     let lastError: FabricApiError | undefined;
     for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
+      ensureCurrent();
       const token = await this.auth.getToken(options.tenantId, scopes);
+      ensureCurrent();
       let response: Response;
       try {
         this.logger?.debug(
@@ -303,6 +317,7 @@ export class FabricApiClient implements IFabricApiClient {
         status: response.status,
         correlationId,
         serviceMessage: detail,
+        retryAfterSeconds: Number(response.headers.get("retry-after")),
         remediation: next,
       },
     );

@@ -52,6 +52,25 @@ Spark Job Definition items.
 
 ### Session modes
 
+The Configuration session details and status indicator share a local
+snapshot. The Sessions pane checks the host's [paginated session list](https://learn.microsoft.com/en-us/rest/api/fabric/lakehouse/livy-sessions/list-livy-sessions)
+against saved links for the active account in this VS Code workspace.
+The account key is not a Fabric submitter object ID. A host listing alone
+does not establish ownership. `InProgress` includes cancelling work;
+`NotStarted` includes queued and starting work. A missing `isHighConcurrency`
+flag does not establish isolation. Join must verify the existing session or
+REPL without entering the normal acquisition path, which can create compute.
+
+**Timeout boundary.** Microsoft documents a [notebook portal timeout
+control](https://learn.microsoft.com/en-us/fabric/data-engineering/author-execute-notebook#session-timeout-config)
+and a [workspace Spark timeout setting](https://learn.microsoft.com/en-us/fabric/data-engineering/workspace-admin-settings).
+Neither establishes a public operation to extend a running
+[Livy session](https://learn.microsoft.com/en-us/fabric/data-engineering/get-started-api-livy)
+or [HC context](https://learn.microsoft.com/en-us/fabric/data-engineering/high-concurrency-livy).
+The required permissions and effect on other REPLs remain unverified. The
+extension does not add a write route or submit keepalive statements.
+Client request timeouts do not change Spark session expiry.
+
 `fabric-connect.sessionMode` selects how runs share Spark, read once per
 session operation by `LivySessionManager` so every caller (notebooks,
 files, Explorer previews and session commands) agrees:

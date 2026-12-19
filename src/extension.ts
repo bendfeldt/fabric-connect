@@ -24,8 +24,10 @@ import { DISPLAY_BOOTSTRAP_CODE } from "./core/displayProtocol";
 import {
   LivySessionManager,
   type SessionMode,
-  listLivySessions,
 } from "./core/livySessionManager";
+import { SessionControls } from "./vscode/sessionControls";
+import { SessionsView } from "./vscode/sessionsView";
+import { sessionPollingClient } from "./vscode/sessionPolling";
 import { CachedItemIndex } from "./core/localItemIndex";
 import { NameCache, guidAt } from "./core/nameCache";
 import { OneLakeClient } from "./core/oneLakeClient";
@@ -70,6 +72,7 @@ import { SignInManager } from "./vscode/signIn";
 import { TenantPicker } from "./vscode/tenantPicker";
 import {
   FabricNotebookController,
+  sessionRoot,
   resolveNotebookHost,
 } from "./vscode/notebookController";
 import {
@@ -120,9 +123,10 @@ export function activate(context: vscode.ExtensionContext): void {
       .get<string>("sessionMode") === "highConcurrency"
       ? "highConcurrency"
       : "isolated";
-  const livyManager = new LivySessionManager(
+  const livyManager: LivySessionManager = new LivySessionManager(
     apiClient,
     {
+      keys: () => context.workspaceState.keys(),
       get: (key) => context.workspaceState.get<string>(key),
       set: (key, value) => {
         void context.workspaceState.update(key, value);
@@ -130,6 +134,17 @@ export function activate(context: vscode.ExtensionContext): void {
     },
     // Defines display() in every session so DataFrames render as tables.
     {
+      requireAccount: true,
+      pollingClient: sessionPollingClient(() => {
+        const profile = signIn.accountSignedIn() ? signIn.current() : undefined;
+        return profile?.accountId &&
+          livyManager.matchesAccount(profile.accountId)
+          ? profile
+          : undefined;
+      }),
+      activeTenant: () =>
+        signIn.accountSignedIn() ? signIn.tenant() : undefined,
+      remoteModules: () => stager.mode() === "remote",
       bootstrap: { code: DISPLAY_BOOTSTRAP_CODE, kind: "pyspark" },
       logger,
       sessionMode,
@@ -228,16 +243,6 @@ export function activate(context: vscode.ExtensionContext): void {
     },
     localBinding: (notebook) => bindingStore.get(notebook),
   };
-  const controller = new FabricNotebookController(
-    livyManager,
-    targetResolver,
-    compute,
-    runContext,
-    () => signIn.tenant(),
-    (resolve) => computeConnection.runWithHost(resolve),
-    (target) => probeLivyHost(apiClient, target),
-    attachmentSources,
-  );
   const resultsPanel = new ResultsPanel();
   const queryRunner = new QueryRunner(
     apiClient,
@@ -287,6 +292,22 @@ export function activate(context: vscode.ExtensionContext): void {
       return { name: entries[0][0], variableCount: entries[0][1].length };
     },
     sessionMode,
+  );
+  let sessionsView: SessionsView | undefined;
+  const controller = new FabricNotebookController(
+    livyManager,
+    targetResolver,
+    compute,
+    runContext,
+    () => signIn.tenant(),
+    (resolve) => computeConnection.runWithHost(resolve),
+    (target) => probeLivyHost(apiClient, target),
+    attachmentSources,
+    (display) => {
+      configurationView.updateSession(display);
+      sessionsView?.update(display);
+    },
+    () => signIn.current() !== undefined && signIn.accountSignedIn(),
   );
   // Lakehouses attached to the active (or Repo-selected) notebook, offered
   // from accessible workspaces in the selected tenant.
@@ -364,9 +385,8 @@ export function activate(context: vscode.ExtensionContext): void {
   void computeConnection.refreshStatus();
   void stager.refreshStatus();
   const textDiff = new NotebookTextDiff();
-  void signIn
-    .restore()
-    .then(() => computeConnection.validateHost(signIn.tenant()));
+  const restored = signIn.restore();
+  void restored.then(() => computeConnection.validateHost(signIn.tenant()));
 
   // The session commands act on: the active notebook's, else the one plain
   // files run on.
@@ -374,18 +394,54 @@ export function activate(context: vscode.ExtensionContext): void {
     const uri = activeFabricNotebookUri();
     const notebook =
       uri === undefined ? undefined : await fabricNotebookFor(uri);
-    return notebook !== undefined && isFabricNotebook(notebook)
+    if (notebook === undefined) return computeHost(await compute());
+    return isFabricNotebook(notebook)
       ? resolveNotebookHost(
           notebook,
           targetResolver,
           compute,
           () => signIn.tenant(),
           attachmentSources,
+          sessionRoot(notebook),
         )
-      : computeHost(await compute());
+      : undefined;
   };
+  const sessions = new SessionControls(
+    livyManager,
+    () => controller.currentSession(),
+    activeSessionHost,
+    async () => {
+      await restored;
+      await controller.waitForHost();
+    },
+  );
+  const pane = new SessionsView(livyManager, sessions, () =>
+    controller.currentSession(),
+  );
+  sessionsView = pane;
+  const sessionsTree = vscode.window.createTreeView("fabricConnect.sessions", {
+    treeDataProvider: pane,
+    showCollapseAll: true,
+  });
+  sessionsTree.message =
+    "Only verified links for this account, VS Code workspace and Lakehouse. Use Fabric monitoring for other sessions.";
+  pane.setVisible(sessionsTree.visible);
 
   context.subscriptions.push(
+    pane,
+    sessionsTree,
+    sessionsTree.onDidChangeVisibility((event) =>
+      pane.setVisible(event.visible),
+    ),
+    vscode.commands.registerCommand("fabric-connect.sessions.refresh", () =>
+      pane.refresh(),
+    ),
+    ...(["join", "terminate", "release"] as const).map((action) =>
+      vscode.commands.registerCommand(
+        `fabric-connect.sessions.${action}`,
+        (node) => runReportingErrors(() => pane.act(action, node)),
+      ),
+    ),
     output,
     computeConnection,
     computeConnection.onDidChange(() => {
@@ -417,12 +473,15 @@ export function activate(context: vscode.ExtensionContext): void {
       "fabricConnect.configuration",
       configurationView,
     ),
-    stager.onDidChange(() => configurationView.refresh()),
+    stager.onDidChange(() => {
+      configurationView.refresh();
+      void pane.refresh(false);
+    }),
     vscode.workspace.onDidChangeConfiguration((event) => {
-      if (
-        event.affectsConfiguration("fabric-connect.variableLibraries") ||
-        event.affectsConfiguration("fabric-connect.sessionMode")
-      ) {
+      if (event.affectsConfiguration("fabric-connect.sessionMode")) {
+        void controller.refreshHostStatus();
+      }
+      if (event.affectsConfiguration("fabric-connect.variableLibraries")) {
         configurationView.refresh();
       }
     }),
@@ -524,6 +583,9 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     signIn,
     signIn.onDidChange(() => {
+      const profile = signIn.accountSignedIn() ? signIn.current() : undefined;
+      livyManager.identityChanged(profile?.accountId ?? profile?.account);
+      void controller.refreshHostStatus();
       void computeConnection.validateHost(signIn.tenant());
       refreshExplorers();
       configurationView.refresh();
@@ -616,20 +678,9 @@ export function activate(context: vscode.ExtensionContext): void {
       }),
     ),
 
-    vscode.commands.registerCommand("fabric-connect.stopLivySession", () =>
-      runReportingErrors(async () => {
-        const host = await activeSessionHost();
-        if (host === undefined) {
-          void vscode.window.showWarningMessage(
-            "No Livy session to stop: open the Fabric notebook whose session is running, or select an execution host and run host-dependent code before trying again.",
-          );
-          return;
-        }
-        await livyManager.stopSession(host.target);
-        void vscode.window.showInformationMessage(
-          `Livy session on ${host.label} stopped.`,
-        );
-      }),
+    vscode.commands.registerCommand(
+      "fabric-connect.stopLivySession",
+      (version?: number) => runReportingErrors(() => sessions.stop(version)),
     ),
 
     vscode.commands.registerCommand("fabric-connect.sessionMode", () =>
@@ -668,24 +719,9 @@ export function activate(context: vscode.ExtensionContext): void {
               ? vscode.ConfigurationTarget.Workspace
               : vscode.ConfigurationTarget.Global,
           );
-        // The mode is saved either way; an unresolvable host just means
-        // there is no previous-mode session to offer to stop.
-        const host = await activeSessionHost().catch(() => undefined);
-        if (
-          host === undefined ||
-          !livyManager.hasSession(host.target, previous)
-        ) {
-          return;
-        }
-        const stop = "Stop It";
-        const answer = await vscode.window.showInformationMessage(
-          `Session mode is now ${choice.label}. The ${previous === "isolated" ? "isolated" : "high-concurrency"} session on ${host.label} is still running.`,
-          stop,
-          "Keep Running",
-        );
-        if (answer === stop) {
-          await livyManager.stopSession(host.target, previous);
-        }
+        await controller.refreshHostStatus();
+        const current = controller.currentSession();
+        if (current) await sessions.stop(current.version, previous);
       }),
     ),
 
@@ -723,68 +759,9 @@ export function activate(context: vscode.ExtensionContext): void {
       }),
     ),
 
-    vscode.commands.registerCommand("fabric-connect.showLivySessions", () =>
-      runReportingErrors(async () => {
-        const activeUri = activeFabricNotebookUri();
-        const notebook =
-          activeUri === undefined
-            ? undefined
-            : await fabricNotebookFor(activeUri);
-        const host =
-          notebook !== undefined && isFabricNotebook(notebook)
-            ? (
-                await resolveNotebookHost(
-                  notebook,
-                  targetResolver,
-                  compute,
-                  () => signIn.tenant(),
-                  attachmentSources,
-                )
-              ).target
-            : // With its Environment: the saved session is keyed by it.
-              computeHost(await compute())?.target;
-        if (host === undefined) {
-          void vscode.window.showWarningMessage(
-            "Open a Fabric notebook, or select an execution host in Configuration, so there is a Lakehouse to list sessions for.",
-          );
-          return;
-        }
-        const sessions = (await listLivySessions(apiClient, host)).filter(
-          (s) => s.jobType !== "SparkBatch",
-        );
-        const active = sessions.filter(
-          (s) => s.state === "InProgress" || s.state === "NotStarted",
-        );
-        if (active.length === 0) {
-          void vscode.window.showInformationMessage(
-            `No active Livy sessions on this Lakehouse (${sessions.length} finished).`,
-          );
-          return;
-        }
-        const chosen = await vscode.window.showQuickPick(
-          active.map((s) => ({
-            label: s.name ?? s.itemName ?? "Livy session",
-            description: s.state,
-            detail: s.submittedDateTime
-              ? `Submitted ${s.submittedDateTime}`
-              : undefined,
-            session: s,
-          })),
-          {
-            placeHolder: "Active Livy sessions — pick one to stop it",
-            canPickMany: true,
-          },
-        );
-        if (chosen === undefined || chosen.length === 0) {
-          return;
-        }
-        for (const item of chosen) {
-          await livyManager.stopSessionById(host, item.session.livyId);
-        }
-        void vscode.window.showInformationMessage(
-          `Stopped ${chosen.length} Livy session${chosen.length === 1 ? "" : "s"}.`,
-        );
-      }),
+    vscode.commands.registerCommand(
+      "fabric-connect.showLivySessions",
+      (version?: number) => runReportingErrors(() => sessions.show(version)),
     ),
 
     vscode.commands.registerCommand("fabric-connect.pythonModules", () =>

@@ -128,6 +128,7 @@ export type LivyErrorKind =
 
 export class FabricApiError extends FabricConnectError {
   readonly status?: number;
+  readonly retryAfterSeconds?: number;
   /** Validated service detail, separate from formatted remediation text. */
   readonly serviceMessage?: string;
   /** Correlation ID from the response, for support cases. */
@@ -137,6 +138,7 @@ export class FabricApiError extends FabricConnectError {
     message: string,
     details: ErrorDetails & {
       status?: number;
+      retryAfterSeconds?: number;
       correlationId?: string;
       serviceMessage?: string;
     },
@@ -147,6 +149,9 @@ export class FabricApiError extends FabricConnectError {
         : `${message} [correlation ID: ${details.correlationId}]`;
     super(suffix, details);
     this.status = details.status;
+    const delay = details.retryAfterSeconds;
+    if (delay && Number.isFinite(delay) && delay > 0)
+      this.retryAfterSeconds = delay;
     this.correlationId = details.correlationId;
     this.serviceMessage = details.serviceMessage;
   }

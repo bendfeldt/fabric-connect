@@ -106,7 +106,9 @@ test("Configuration shows the Variable Library status and opens its picker", asy
   assert.ok(modeNode);
   const modeItem = view.getTreeItem(modeNode) as unknown as TestTreeItem;
   assert.equal(modeItem.description, "High concurrency");
-  assert.equal(modeItem.command?.command, "fabric-connect.sessionMode");
+  assert.equal(modeItem.command, undefined);
+  assert.equal(modeItem.collapsibleState, 2);
+  assert.ok(view.getTreeItem(modeNode).id);
   view.dispose();
 
   const emptyView = new ConfigurationView(

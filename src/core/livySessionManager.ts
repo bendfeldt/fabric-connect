@@ -12,11 +12,7 @@
  *    traceback, exactly as the portal shows it.
  */
 
-import {
-  HC_MAX_REPLS,
-  LIVY_API_VERSION,
-  NETWORK_OUTAGE_GRACE_MS,
-} from "./constants";
+import { HC_MAX_REPLS, NETWORK_OUTAGE_GRACE_MS } from "./constants";
 import { AuthError, FabricApiError, LivyError } from "./errors";
 import {
   ExecutionDiagnostics,
@@ -25,6 +21,20 @@ import {
   type StatementRole,
 } from "./executionDiagnostics";
 import { type ApiClientLogger, isNetworkFailure } from "./fabricApiClient";
+import {
+  livyBase,
+  livyId,
+  ordinaryDetailLimit,
+  verifyLinks,
+  type LinkedSession,
+  type SessionLink,
+} from "./livyCatalog";
+export {
+  livyId,
+  listLivySessions,
+  type LivySessionSummary,
+} from "./livyCatalog";
+import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import type { CancelToken, IFabricApiClient } from "./types";
 
@@ -44,9 +54,21 @@ export interface LivyTarget {
  */
 export type SessionMode = "isolated" | "highConcurrency";
 
+/** A local observation, never a request to start or reattach compute. */
+export interface SessionSnapshot {
+  readonly mode: SessionMode;
+  readonly state: string;
+  readonly livySessionId?: string;
+  readonly hcId?: string;
+  readonly replId?: string;
+  readonly replacing: boolean;
+  readonly generation: number;
+}
+
 /** A target with the session mode resolved once per public operation. */
 interface SessionTarget extends LivyTarget {
   readonly mode: SessionMode;
+  readonly accountKey?: string;
 }
 
 export interface LivyStatementResult {
@@ -72,6 +94,8 @@ export interface LivySessionSetup {
 }
 
 export interface ILivySessionManager {
+  snapshot(target: LivyTarget, mode?: SessionMode): SessionSnapshot;
+  onDidChangeSession(listener: () => void): { dispose(): void };
   /** `mode` overrides the configured mode, e.g. to find the previous one's. */
   hasSession(target: LivyTarget, mode?: SessionMode): boolean;
   execute(
@@ -91,65 +115,19 @@ export interface ILivySessionManager {
    */
   restartSession(target: LivyTarget, token: CancelToken): Promise<void>;
   stopSession(target: LivyTarget, mode?: SessionMode): Promise<void>;
+  forgetLocal(target: LivyTarget, mode: SessionMode): void;
   /** Stops a session by its Livy ID (e.g. an orphan from the session list). */
-  stopSessionById(target: LivyTarget, livyId: string): Promise<void>;
+  stopSessionById(
+    target: LivyTarget,
+    livyId: string,
+    mode?: SessionMode,
+  ): Promise<void>;
   dispose(): Promise<void>;
-}
-
-/** A Livy session or batch as listed by the Fabric monitoring API. */
-export interface LivySessionSummary {
-  readonly livyId: string;
-  readonly state: string;
-  readonly jobType?: string;
-  readonly name?: string;
-  readonly itemName?: string;
-  readonly submittedDateTime?: string;
-}
-
-/** Lists Livy sessions and batches recorded for a Lakehouse (GET only). */
-export async function listLivySessions(
-  api: IFabricApiClient,
-  target: LivyTarget,
-): Promise<LivySessionSummary[]> {
-  let response;
-  try {
-    response = await api.request<{ value?: Array<Record<string, unknown>> }>({
-      method: "GET",
-      path: `/workspaces/${target.workspaceId}/lakehouses/${target.lakehouseId}/livySessions`,
-      tenantId: target.tenantId,
-    });
-  } catch (cause) {
-    throw new LivyError("Failed to list the Livy sessions of the Lakehouse.", {
-      operation: "list Livy sessions",
-      entity: "host Lakehouse",
-      kind: "protocol",
-      remediation:
-        "Check that you have at least Viewer access to the workspace, then retry.",
-      cause,
-    });
-  }
-  return (response.body?.value ?? []).flatMap((s) => {
-    const livyId = s["livyId"];
-    if (typeof livyId !== "string") {
-      return [];
-    }
-    const text = (key: string) =>
-      typeof s[key] === "string" ? (s[key] as string) : undefined;
-    return [
-      {
-        livyId,
-        state: text("state") ?? "Unknown",
-        jobType: text("jobType"),
-        name: text("livyName"),
-        itemName: text("itemName"),
-        submittedDateTime: text("submittedDateTime"),
-      },
-    ];
-  });
 }
 
 /** Persists session IDs across VS Code reloads (backed by workspaceState). */
 export interface SessionStore {
+  keys?(): Iterable<string>;
   get(key: string): string | undefined;
   set(key: string, value: string | undefined): void;
 }
@@ -209,6 +187,12 @@ const HC_STARTING_STATES = new Set([
 const HC_DEAD_STATES = new Set(["Dead", "Killed", "Failed", "Deleting"]);
 
 export interface LivySessionManagerOptions {
+  /** Separate GET-only client that never prompts or falls back to interactive access. */
+  readonly pollingClient?: IFabricApiClient;
+  readonly activeTenant?: () => string | undefined;
+  readonly remoteModules?: () => boolean;
+  /** Workspace-backed stores must never fall back to legacy, accountless keys. */
+  readonly requireAccount?: boolean;
   readonly logger?: ApiClientLogger;
   readonly now?: () => number;
   readonly pollIntervalMs?: number;
@@ -224,16 +208,61 @@ export interface LivySessionManagerOptions {
   readonly sessionMode?: () => SessionMode;
 }
 
+interface Observation {
+  readonly target: SessionTarget;
+  readonly generation: number;
+  readonly state: string;
+  readonly livySessionId?: string;
+  readonly replId?: string;
+}
+
+function sameHost(a: LivyTarget, b: LivyTarget): boolean {
+  return (
+    a.tenantId.toLowerCase() === b.tenantId.toLowerCase() &&
+    a.workspaceId.toLowerCase() === b.workspaceId.toLowerCase() &&
+    a.lakehouseId.toLowerCase() === b.lakehouseId.toLowerCase()
+  );
+}
+
+export class StopPendingError extends LivyError {}
+
+function pendingKey(target: LivyTarget, id: string): string {
+  return `${target.tenantId}/${livyBase(target)}/${id}`;
+}
+
 export class LivySessionManager implements ILivySessionManager {
+  private readonly pendingStops = new Map<
+    string,
+    {
+      selected: LinkedSession;
+      links: SessionLink[];
+      target: LivyTarget;
+      generation: number;
+    }
+  >();
+  private continuation?: {
+    activeKey: string;
+    offset: number;
+    pendingOffset: number;
+  };
+  private accountKey?: string;
+  private identity = 0;
+  private readonly selections = new WeakMap<
+    LinkedSession,
+    {
+      identity: number;
+      activeKey: string;
+      links: SessionLink[];
+    }
+  >();
+  private readonly requireAccount: boolean;
   private readonly sessions = new Map<string, Promise<string>>();
   /** Per-session promise chain: executions queue instead of racing. */
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly activeSetups = new Map<string, string>();
-  /** High-concurrency session ID → the Livy session and REPL it runs in. */
-  private readonly hcRepls = new Map<
-    string,
-    { readonly livySessionId: string; readonly replId: string }
-  >();
+  private readonly observations = new Map<string, Observation>();
+  private readonly listeners = new Set<() => void>();
+  private generation = 0;
   /**
    * In-flight high-concurrency acquires per `sessionTag`. Fabric packs a
    * REPL into an existing Livy session only once that session exists, so
@@ -246,7 +275,10 @@ export class LivySessionManager implements ILivySessionManager {
    * until the new REPL is ready, so a failed restart restores it and a Stop
    * meanwhile deletes it.
    */
-  private readonly replaced = new Map<string, string>();
+  private readonly replaced = new Map<
+    string,
+    { id: string; observation?: Observation }
+  >();
   /** Session key → the high-concurrency restart in flight; they queue. */
   private readonly replacements = new Map<string, Promise<unknown>>();
   private readonly pollIntervalMs: number;
@@ -260,8 +292,9 @@ export class LivySessionManager implements ILivySessionManager {
   constructor(
     private readonly api: IFabricApiClient,
     private readonly store: SessionStore,
-    options: LivySessionManagerOptions = {},
+    private readonly options: LivySessionManagerOptions = {},
   ) {
+    this.requireAccount = options.requireAccount ?? false;
     this.pollIntervalMs = options.pollIntervalMs ?? 1000;
     this.sessionStartTimeoutMs = options.sessionStartTimeoutMs ?? 5 * 60 * 1000;
     this.sleep =
@@ -273,12 +306,517 @@ export class LivySessionManager implements ILivySessionManager {
     this.sessionMode = options.sessionMode ?? (() => "isolated");
   }
 
+  private get awaitingAccount(): boolean {
+    return this.requireAccount && this.accountKey === undefined;
+  }
+
+  get supportsSilentReads(): boolean {
+    return this.options.pollingClient !== undefined;
+  }
+
+  get accountRevision(): number {
+    return this.identity;
+  }
+
+  matchesAccount(id: string): boolean {
+    return (
+      !!id && this.accountKey === createHash("sha256").update(id).digest("hex")
+    );
+  }
+
   private resolve(target: LivyTarget, mode?: SessionMode): SessionTarget {
-    return { ...target, mode: mode ?? this.sessionMode() };
+    if (this.awaitingAccount) {
+      throw new AuthError(
+        "Cannot use the Livy session without a restored Fabric account.",
+        {
+          operation: "use Livy session",
+          entity: hostEntity(target),
+          remediation:
+            "Wait for account restoration or run 'Fabric: Sign In', then retry.",
+        },
+      );
+    }
+    return {
+      ...target,
+      mode: mode ?? this.sessionMode(),
+      accountKey: this.accountKey,
+    };
+  }
+
+  /** Bind saved handles to an account without storing its sign-in name. */
+  identityChanged(account: string | undefined): void {
+    this.accountKey = !account?.trim()
+      ? undefined
+      : createHash("sha256").update(account).digest("hex");
+    this.resetSessions();
+    this.changed();
+  }
+
+  private links(target: LivyTarget): SessionLink[] {
+    if (!this.accountKey) return [];
+    const result: SessionLink[] = [];
+    const suffix = `/account-${this.accountKey}`;
+    const host = `${target.tenantId}/${target.workspaceId}/${target.lakehouseId}/`;
+    for (const key of this.store.keys?.() ?? []) {
+      if (!key.endsWith(suffix)) continue;
+      const mode = key.startsWith("livy-hc-session/")
+        ? "highConcurrency"
+        : "isolated";
+      const prefix =
+        (mode === "isolated" ? "livy-session/" : "livy-hc-session/") + host;
+      if (!key.startsWith(prefix)) continue;
+      // Only a canonical Environment and/or a hashed notebook scope can sit
+      // between the host and the exact account suffix. Never read foreign values.
+      const middle = key.slice(prefix.length - 1, -suffix.length);
+      const parsed =
+        /^(?:\/([A-Fa-f\d]{8}-(?:[A-Fa-f\d]{4}-){3}[A-Fa-f\d]{12}))?(?:\/notebook-[a-f\d]{64})?$/.exec(
+          middle,
+        );
+      if (!parsed) continue;
+      const id = this.store.get(key);
+      if (!id || livyId(id) !== id) continue;
+      result.push({
+        key,
+        mode,
+        id,
+        environmentId: parsed[1],
+        generation: this.observations.get(key)?.generation ?? 0,
+        replacing: this.replaced.has(key) || this.replacements.has(key),
+      });
+    }
+    return result;
+  }
+
+  private stale(target: LivyTarget): LivyError {
+    return new LivyError(
+      "The linked session, account, or execution target changed or is not ready.",
+      {
+        operation: "verify linked Livy session",
+        entity: hostEntity(target),
+        kind: "cancelled",
+        remediation:
+          "Wait for active work to finish and refresh Sessions before trying again.",
+      },
+    );
+  }
+
+  async linkedSessions(
+    target: LivyTarget,
+    valid: () => boolean = () => true,
+    {
+      mode = this.sessionMode(),
+      selected,
+      polling = false,
+    }: {
+      mode?: SessionMode;
+      selected?: LinkedSession;
+      polling?: boolean;
+    } = {},
+  ): Promise<{ rows: LinkedSession[]; incomplete: boolean }> {
+    const reader = polling ? this.options.pollingClient : this.api;
+    if (!reader) throw this.stale(target);
+    const identity = this.identity;
+    const available = () =>
+      !!this.accountKey &&
+      identity === this.identity &&
+      valid() &&
+      (!this.options.activeTenant ||
+        this.options.activeTenant() === target.tenantId);
+    if (!available()) return { rows: [], incomplete: true };
+    const activeKey = sessionKey(this.resolve(target, mode));
+    const otherKey = sessionKey(
+      this.resolve(
+        target,
+        mode === "isolated" ? "highConcurrency" : "isolated",
+      ),
+    );
+    const saved = this.links(target);
+    // A confirmation must not wait behind unrelated detail reads. Check the
+    // selected handles plus duplicate saved IDs, with the active scope first.
+    const proof = selected && this.selections.get(selected);
+    const candidates = proof
+      ? saved.filter((link) =>
+          proof.links.some(
+            (other) => other.key === link.key || other.id === link.id,
+          ),
+        )
+      : saved;
+    const pending = proof
+      ? []
+      : [...this.pendingStops.values()].filter((stop) =>
+          sameHost(target, stop.target),
+        );
+    const eligible = candidates.filter(
+      (link) =>
+        !pending.some((stop) =>
+          stop.links.some(
+            (original) =>
+              original.key === link.key &&
+              original.id === link.id &&
+              original.generation === link.generation,
+          ),
+        ),
+    );
+    // Keep the active link first. Rotate siblings and stop confirmations
+    // independently so neither queue can starve the other.
+    const active = eligible.filter((link) => link.key === activeKey);
+    const siblings = eligible.filter((link) => link.key !== activeKey);
+    const cursor =
+      !proof && this.continuation?.activeKey === activeKey
+        ? this.continuation
+        : undefined;
+    const offset =
+      cursor && cursor.offset < siblings.length ? cursor.offset : 0;
+    const pendingOffset =
+      cursor && cursor.pendingOffset < pending.length
+        ? cursor.pendingOffset
+        : 0;
+    const limit = ordinaryDetailLimit(pending.length > 0);
+    const ordered = [
+      ...active,
+      ...siblings.slice(offset),
+      ...siblings.slice(0, offset),
+    ];
+    const { verified, incomplete, ended } = await verifyLinks(
+      reader,
+      target,
+      ordered,
+      available,
+      [...pending.slice(pendingOffset), ...pending.slice(0, pendingOffset)].map(
+        (stop) => stop.selected,
+      ),
+    );
+    if (!available() || !isDeepStrictEqual(this.links(target), saved))
+      throw this.stale(target);
+    if (!proof)
+      this.continuation = {
+        activeKey,
+        offset: incomplete && eligible.length > limit ? offset + limit - 1 : 0,
+        pendingOffset: pending.length > 1 ? pendingOffset + 1 : 0,
+      };
+    for (const stop of pending) {
+      const id = stop.selected.livyId;
+      if (!ended.includes(id)) continue;
+      this.pendingStops.delete(pendingKey(target, id));
+      this.reconcileStop(target, id, stop.generation);
+      this.clearDetached(stop.links);
+      this.changed();
+    }
+    const rows = verified.map(({ row, links, activity }): LinkedSession => {
+      const stopPending = this.pendingStops.has(pendingKey(target, row.livyId));
+      const active = links.find(
+        (link) =>
+          link.key === activeKey && this.store.get(link.key) === link.id,
+      );
+      const link = active ?? links[0];
+      const shared = link.mode === "highConcurrency";
+      const observed = this.observations.get(activeKey);
+      const current =
+        !stopPending &&
+        activity !== "Pending" &&
+        !!active &&
+        this.sessions.has(activeKey) &&
+        observed?.livySessionId === row.livyId &&
+        observed.replId === active.replId;
+      const replacing = links.some((candidate) => candidate.replacing);
+      const blocked = () => {
+        if (stopPending) return "Stop pending. Refresh to verify termination.";
+        if (current) return "Current";
+        if (this.sessions.has(activeKey) || this.sessions.has(otherKey))
+          return "Stop or release the current session first.";
+        if (!active)
+          return "Open the linked notebook or file host with the original mode and Environment.";
+        if (replacing || this.queues.has(activeKey))
+          return "Wait for local work to finish.";
+        if (activity !== "Idle" || (shared && active.hcState !== "Idle"))
+          return "Wait for idle compute and REPL.";
+        if (
+          row.isHighConcurrency !== shared ||
+          saved.some(
+            (other) =>
+              other.key !== link.key &&
+              other.mode === link.mode &&
+              other.id === link.id,
+          ) ||
+          links.some(
+            (other) =>
+              other.mode !== link.mode ||
+              other.environmentId !== link.environmentId ||
+              (other !== link &&
+                (!shared ||
+                  other.id === link.id ||
+                  other.replId === link.replId)),
+          )
+        )
+          return "Session mode or link compatibility could not be verified.";
+        if (
+          this.options.remoteModules?.() === false ||
+          this.store.get(`${activeKey}/setup-state`) !== undefined
+        )
+          return "Module setup cannot be verified. Use Run to check setup.";
+        return undefined;
+      };
+      const session = Object.freeze({
+        ...row,
+        hasHcLink: links.some(
+          (candidate) => candidate.mode === "highConcurrency",
+        ),
+        stopPending,
+        activity,
+        mode: link.mode,
+        environmentId: link.environmentId,
+        hcId: shared ? link.id : undefined,
+        replId: link.replId,
+        replacing,
+        current,
+        activeScope: !!active,
+        joinBlocked: blocked(),
+      });
+      this.selections.set(session, {
+        identity,
+        activeKey,
+        links: links.slice().sort((a, b) => a.key.localeCompare(b.key)),
+      });
+      return session;
+    });
+    for (const { selected: stopped } of pending) {
+      if (
+        !ended.includes(stopped.livyId) &&
+        !rows.some((row) => row.livyId === stopped.livyId)
+      ) {
+        rows.push({
+          livyId: stopped.livyId,
+          hasHcLink: stopped.hasHcLink,
+          mode: stopped.mode,
+          state: "Unconfirmed",
+          activity: "Stop pending",
+          stopPending: true,
+          current: false,
+          activeScope: false,
+          replacing: false,
+          joinBlocked: "Stop pending. Refresh to verify termination.",
+        });
+      }
+    }
+    return { rows, incomplete };
+  }
+
+  /** Re-check opaque manager-issued evidence, not a command argument's fields. */
+  private async recheck(
+    target: LivyTarget,
+    selected: LinkedSession,
+    valid: () => boolean,
+    mode: SessionMode,
+  ) {
+    const proof = this.selections.get(selected);
+    if (
+      !proof ||
+      !valid() ||
+      proof.identity !== this.identity ||
+      proof.activeKey !== sessionKey(this.resolve(target, mode)) ||
+      selected.replacing ||
+      selected.stopPending
+    )
+      throw this.stale(target);
+    const { rows } = await this.linkedSessions(target, valid, {
+      mode,
+      selected,
+    });
+    const fresh = rows.find((row) => row.livyId === selected.livyId);
+    if (
+      !fresh ||
+      fresh.stopPending ||
+      !valid() ||
+      !isDeepStrictEqual(proof, this.selections.get(fresh)) ||
+      fresh.state !== selected.state ||
+      fresh.activity !== selected.activity ||
+      fresh.jobInstanceId !== selected.jobInstanceId ||
+      fresh.isHighConcurrency !== selected.isHighConcurrency ||
+      fresh.submittedDateTime !== selected.submittedDateTime
+    )
+      throw this.stale(target);
+    return { fresh, proof };
+  }
+
+  /** Deliberately bypasses acquisition and bootstrap. The saved ID is already
+   * persisted; commit synchronously only if no execution won the race. */
+  async reconnect(
+    target: LivyTarget,
+    selected: LinkedSession,
+    valid: () => boolean,
+  ): Promise<void> {
+    if (selected.joinBlocked) throw this.stale(target);
+    const resolved = this.resolve(target);
+    const key = sessionKey(resolved);
+    const generation = this.generation;
+    const ready = () =>
+      valid() &&
+      generation === this.generation &&
+      this.sessionMode() === resolved.mode &&
+      !this.queues.has(key) &&
+      !this.sessions.has(key) &&
+      !this.replacements.has(key) &&
+      !this.replaced.has(key);
+    const { fresh, proof } = await this.recheck(
+      target,
+      selected,
+      ready,
+      resolved.mode,
+    );
+    const saved = fresh.hcId ?? fresh.livyId;
+    if (
+      !ready() ||
+      proof.identity !== this.identity ||
+      fresh.joinBlocked ||
+      this.store.get(key) !== saved
+    )
+      throw this.stale(target);
+    this.sessions.set(key, Promise.resolve(saved));
+    this.observations.delete(key);
+    this.observe(resolved, "idle", fresh.livyId, fresh.replId);
+  }
+
+  async releaseLinked(
+    target: LivyTarget,
+    selected: LinkedSession,
+    valid: () => boolean,
+  ): Promise<void> {
+    const { fresh, proof } = await this.recheck(
+      target,
+      selected,
+      valid,
+      "highConcurrency",
+    );
+    if (
+      !valid() ||
+      proof.identity !== this.identity ||
+      !fresh.activeScope ||
+      fresh.activity === "Pending" ||
+      !fresh.replId ||
+      !fresh.hcId ||
+      this.store.get(proof.activeKey) !== fresh.hcId ||
+      this.replaced.has(proof.activeKey)
+    )
+      throw this.stale(target);
+    await this.stopSession(target, "highConcurrency");
+  }
+
+  async terminateLinked(
+    target: LivyTarget,
+    selected: LinkedSession,
+    valid: () => boolean,
+    mode = this.sessionMode(),
+  ): Promise<void> {
+    const { proof } = await this.recheck(target, selected, valid, mode);
+    if (!valid() || proof.identity !== this.identity) throw this.stale(target);
+    const generation = this.generation;
+    try {
+      await this.stopSessionById(
+        target,
+        selected.livyId,
+        mode,
+        selected.activity === "Pending",
+      );
+    } catch (error) {
+      if (
+        error instanceof StopPendingError &&
+        proof.identity === this.identity
+      ) {
+        this.pendingStops.set(pendingKey(target, selected.livyId), {
+          selected,
+          links: proof.links,
+          generation,
+          target: {
+            tenantId: target.tenantId,
+            workspaceId: target.workspaceId,
+            lakehouseId: target.lakehouseId,
+          },
+        });
+        this.changed();
+      }
+      throw error;
+    }
+    if (proof.identity !== this.identity) return;
+    this.clearDetached(proof.links);
+    this.changed();
+  }
+
+  private clearDetached(links: SessionLink[]): void {
+    // Unattached sibling handles have no observations to reconcile by ID.
+    for (const link of links) {
+      if (
+        !this.sessions.has(link.key) &&
+        !this.observations.has(link.key) &&
+        !this.replaced.has(link.key) &&
+        this.store.get(link.key) === link.id
+      ) {
+        this.store.set(link.key, undefined);
+        this.store.set(`${link.key}/setup-state`, undefined);
+      }
+    }
   }
 
   hasSession(target: LivyTarget, mode?: SessionMode): boolean {
+    if (this.awaitingAccount) return false;
     return this.store.get(sessionKey(this.resolve(target, mode))) !== undefined;
+  }
+
+  onDidChangeSession(listener: () => void): { dispose(): void } {
+    this.listeners.add(listener);
+    return { dispose: () => this.listeners.delete(listener) };
+  }
+
+  private changed(): void {
+    for (const listener of this.listeners) listener();
+  }
+
+  snapshot(target: LivyTarget, mode?: SessionMode): SessionSnapshot {
+    if (this.awaitingAccount) {
+      return {
+        mode: mode ?? this.sessionMode(),
+        state: "No session",
+        replacing: false,
+        generation: 0,
+      };
+    }
+    const resolved = this.resolve(target, mode);
+    const key = sessionKey(resolved);
+    const id = livyId(this.store.get(key));
+    const observed = this.observations.get(key);
+    return {
+      mode: resolved.mode,
+      state: observed?.state ?? (id ? "Saved (unverified)" : "No session"),
+      livySessionId:
+        resolved.mode === "isolated" ? id : observed?.livySessionId,
+      hcId: resolved.mode === "highConcurrency" ? id : undefined,
+      replId: observed?.replId,
+      replacing: this.replaced.has(key),
+      generation: observed?.generation ?? 0,
+    };
+  }
+
+  private observe(
+    target: SessionTarget,
+    state: string,
+    livySessionId?: string,
+    replId?: string,
+  ): void {
+    const key = sessionKey(target);
+    const previous = this.observations.get(key);
+    if (
+      previous?.state === state &&
+      previous.livySessionId === livySessionId &&
+      previous.replId === replId
+    )
+      return;
+    this.observations.set(key, {
+      target,
+      state,
+      generation: previous?.generation ?? ++this.generation,
+      livySessionId,
+      replId,
+    });
+    this.changed();
   }
 
   async startSession(target: LivyTarget, token: CancelToken): Promise<void> {
@@ -312,31 +850,61 @@ export class LivySessionManager implements ILivySessionManager {
     }
   }
 
-  async stopSessionById(target: LivyTarget, livyId: string): Promise<void> {
-    const resolved = this.resolve(target);
-    const key = sessionKey(resolved);
-    const tracked = this.store.get(key);
-    if (resolved.mode === "isolated" && tracked === livyId) {
-      await this.stopSession(target);
-      return;
+  async stopSessionById(
+    target: LivyTarget,
+    id: string,
+    mode?: SessionMode,
+    queued = false,
+  ): Promise<void> {
+    if (livyId(id) !== id) {
+      throw new LivyError(
+        "Cannot stop the selected Livy session: invalid session ID.",
+        {
+          operation: "stop Livy session",
+          entity: hostEntity(target),
+          kind: "protocol",
+          remediation: "Refresh the session list and select a valid session.",
+        },
+      );
     }
-    try {
-      await this.api.request({
-        method: "DELETE",
-        path: `${livyBase(target)}/sessions/${livyId}`,
-        tenantId: target.tenantId,
-      });
-    } catch (cause) {
-      if (!isGone(cause)) {
-        throw cause; // it may still run: keep tracking it
-      }
-    }
+    const resolved = this.resolve(target, mode);
+    // A handle can move into or out of the restart fallback during DELETE.
+    // Inspect both collections on completion, but never evict a newer acquire.
+    const generation = this.generation;
+    const identity = this.identity;
     if (
-      tracked !== undefined &&
-      this.hcRepls.get(tracked)?.livySessionId === livyId
+      !queued &&
+      resolved.mode === "isolated" &&
+      this.store.get(sessionKey(resolved)) === id
     ) {
-      // The shared Livy session is gone, and with it this REPL.
-      this.forgetSession(resolved, tracked);
+      await this.stopSession(target, "isolated");
+    } else {
+      // Queued compute may not have a Livy endpoint yet. Keep its link
+      // until DELETE succeeds or monitoring confirms termination.
+      await this.deleteSession({ ...resolved, mode: "isolated" }, id, queued);
+    }
+    if (identity !== this.identity) return;
+    this.reconcileStop(target, id, generation);
+    this.changed();
+  }
+
+  private reconcileStop(
+    target: LivyTarget,
+    id: string,
+    generation: number,
+  ): void {
+    const matches = (entry: Observation | undefined) =>
+      entry !== undefined &&
+      entry.generation <= generation &&
+      entry.livySessionId === id &&
+      sameHost(target, entry.target);
+    for (const [key, entry] of this.replaced) {
+      if (matches(entry.observation)) this.replaced.delete(key);
+    }
+    for (const [key, entry] of this.observations) {
+      if (matches(entry)) {
+        this.forgetSession(entry.target, this.store.get(key));
+      }
     }
   }
 
@@ -382,6 +950,10 @@ export class LivySessionManager implements ILivySessionManager {
         }
       });
     this.queues.set(key, run);
+    const settled = () => {
+      if (this.queues.get(key) === run) this.queues.delete(key);
+    };
+    run.then(settled, settled);
     return run;
   }
 
@@ -389,7 +961,7 @@ export class LivySessionManager implements ILivySessionManager {
     const resolved = this.resolve(target, mode);
     const key = sessionKey(resolved);
     const sessionId = this.store.get(key);
-    const replacing = this.replaced.get(key);
+    const replacing = this.replaced.get(key)?.id;
     this.replaced.delete(key);
     this.forgetSession(resolved, sessionId);
     // Both are attempted, so one failed delete cannot leak the other REPL.
@@ -405,6 +977,13 @@ export class LivySessionManager implements ILivySessionManager {
   }
 
   /** Drops the tracked session locally; nothing is sent to Fabric. */
+  forgetLocal(target: LivyTarget, mode: SessionMode): void {
+    const resolved = this.resolve(target, mode);
+    const key = sessionKey(resolved);
+    if (!this.replaced.has(key))
+      this.forgetSession(resolved, this.store.get(key));
+  }
+
   private forgetSession(
     target: SessionTarget,
     sessionId: string | undefined,
@@ -413,27 +992,48 @@ export class LivySessionManager implements ILivySessionManager {
     this.sessions.delete(key);
     this.store.set(key, undefined);
     this.clearSetupState(target, sessionId);
-    if (sessionId !== undefined) {
-      this.hcRepls.delete(sessionId);
-    }
+    this.observations.delete(key);
+    this.changed();
   }
 
   private async deleteSession(
     target: SessionTarget,
     sessionId: string,
+    queued = false,
   ): Promise<void> {
+    this.checkAccount(target);
+    // Stop deliberately detaches before DELETE. Guard retries by identity,
+    // not by the selection or observation which that detach invalidates.
+    const identity = this.identity;
     const path =
       target.mode === "highConcurrency"
         ? `${livyBase(target)}/highConcurrencySessions/${sessionId}`
         : `${livyBase(target)}/sessions/${sessionId}`;
     try {
-      await this.api.request({
+      const response = await this.api.request({
         method: "DELETE",
         path,
         tenantId: target.tenantId,
+        isCurrent: () =>
+          identity === this.identity &&
+          this.accountKey === target.accountKey &&
+          (!this.options.activeTenant ||
+            this.options.activeTenant() === target.tenantId),
       });
+      if (response.status === 202) {
+        throw new StopPendingError(
+          "Fabric accepted the stop request but has not confirmed termination.",
+          {
+            operation: "stop Livy session",
+            entity: hostEntity(target),
+            kind: "protocol",
+            remediation:
+              "Refresh Show Livy Sessions to verify the remote state.",
+          },
+        );
+      }
     } catch (cause) {
-      if (cause instanceof FabricApiError && cause.status === 404) {
+      if (!queued && cause instanceof FabricApiError && cause.status === 404) {
         return; // already gone — nothing to stop
       }
       throw cause;
@@ -453,6 +1053,7 @@ export class LivySessionManager implements ILivySessionManager {
     diagnostics: ExecutionDiagnostics,
     packKey?: string,
   ): Promise<{ session: Promise<string>; sessionId: string }> {
+    this.checkAccount(target);
     if (target.mode === "isolated") {
       await this.stopSession(target, target.mode);
       const session = this.getOrCreateSession(
@@ -482,10 +1083,10 @@ export class LivySessionManager implements ILivySessionManager {
     this.throwIfCancelled(token, target);
     const key = sessionKey(target);
     const old = this.store.get(key);
-    const oldRepl = old === undefined ? undefined : this.hcRepls.get(old);
+    const oldRepl = this.observations.get(key);
     this.forgetSession(target, old);
     if (old !== undefined) {
-      this.replaced.set(key, old);
+      this.replaced.set(key, { id: old, observation: oldRepl });
     }
     const session = this.getOrCreateSession(
       target,
@@ -499,17 +1100,19 @@ export class LivySessionManager implements ILivySessionManager {
     } catch (error) {
       // Unless a Stop already took the old REPL, keep it: deleting it could
       // end the shared Livy session. A new REPL still starting is released.
-      if (old !== undefined && this.replaced.get(key) === old) {
+      if (old !== undefined && this.replaced.get(key)?.id === old) {
         this.replaced.delete(key);
         const pending = this.store.get(key);
         if (!this.sessions.has(key)) {
           // Restore before any await, so a Stop meanwhile finds the old REPL.
           this.store.set(key, old);
           if (oldRepl !== undefined) {
-            this.hcRepls.set(old, oldRepl);
+            this.observations.set(key, oldRepl);
+          } else {
+            this.observations.delete(key);
           }
+          this.changed();
           if (pending !== undefined && pending !== old) {
-            this.hcRepls.delete(pending);
             await this.deleteSession(target, pending).catch(() => undefined);
           }
         } else {
@@ -519,8 +1122,9 @@ export class LivySessionManager implements ILivySessionManager {
       }
       throw error;
     }
-    if (old !== undefined && this.replaced.get(key) === old) {
+    if (old !== undefined && this.replaced.get(key)?.id === old) {
       this.replaced.delete(key);
+      this.changed();
       if (old !== sessionId) {
         // Best effort: an undeleted REPL ends with the Livy session's timeout.
         await this.deleteSession(target, old).catch(() => undefined);
@@ -533,12 +1137,21 @@ export class LivySessionManager implements ILivySessionManager {
     // Sessions are intentionally left running on dispose: reattachment on
     // the next VS Code reload reuses them (matching portal behavior)
     // instead of orphaning a new session per reload.
+    this.resetSessions();
+    this.listeners.clear();
+  }
+
+  private resetSessions(): void {
+    this.identity++;
+    this.pendingStops.clear();
+    this.continuation = undefined;
     this.sessions.clear();
     this.queues.clear();
     this.activeSetups.clear();
-    this.hcRepls.clear();
+    this.observations.clear();
     this.replaced.clear();
     this.replacements.clear();
+    this.hcAcquires.clear();
   }
 
   private async executeNow(
@@ -591,6 +1204,7 @@ export class LivySessionManager implements ILivySessionManager {
             return { ...result, setupFailed: true };
           }
         }
+        this.throwIfSuperseded(target, session);
         this.activeSetups.set(this.setupCacheKey(target, sessionId), setup.key);
         this.store.set(
           `${sessionKey(target)}/setup-state`,
@@ -859,6 +1473,7 @@ export class LivySessionManager implements ILivySessionManager {
     diagnostics: ExecutionDiagnostics,
     packKey?: string,
   ): Promise<string> {
+    this.checkAccount(target);
     const key = sessionKey(target);
     const existing = this.sessions.get(key);
     if (existing !== undefined) {
@@ -879,10 +1494,32 @@ export class LivySessionManager implements ILivySessionManager {
       .catch((error) => {
         if (this.sessions.get(key) === created) {
           this.sessions.delete(key); // allow retry after a failed start
+          const known = this.observations.get(key);
+          if (
+            target.mode === "highConcurrency" &&
+            this.store.get(key) &&
+            known?.livySessionId
+          ) {
+            this.observations.set(key, {
+              ...known,
+              state: "Saved (unverified)",
+            });
+          } else {
+            this.observations.delete(key);
+          }
+          this.changed();
         }
         throw error;
       });
     this.sessions.set(key, created);
+    const previous = this.observations.get(key);
+    this.observations.delete(key);
+    this.observe(
+      target,
+      this.store.get(key) ? "Checking saved session" : "Starting",
+      previous?.livySessionId,
+      previous?.replId,
+    );
     return created;
   }
 
@@ -927,11 +1564,16 @@ export class LivySessionManager implements ILivySessionManager {
 
   /** Where a session's statements live: a Livy session, or an HC REPL. */
   private replPath(target: SessionTarget, sessionId: string): string {
+    this.checkAccount(target);
     if (target.mode === "isolated") {
       return `${livyBase(target)}/sessions/${sessionId}`;
     }
-    const repl = this.hcRepls.get(sessionId);
-    if (repl === undefined) {
+    const repl = this.observations.get(sessionKey(target));
+    if (
+      repl?.livySessionId === undefined ||
+      repl.replId === undefined ||
+      this.store.get(sessionKey(target)) !== sessionId
+    ) {
       throw new LivyError(
         "The high-concurrency session has no known Livy session or REPL.",
         {
@@ -996,7 +1638,7 @@ export class LivySessionManager implements ILivySessionManager {
       if (this.store.get(key) === persisted) {
         this.store.set(key, undefined);
         this.clearSetupState(target, persisted);
-        this.hcRepls.delete(persisted);
+        this.observe(target, "Starting");
       }
     }
 
@@ -1038,6 +1680,7 @@ export class LivySessionManager implements ILivySessionManager {
         }
         this.throwIfSuperseded(target, acquisition);
         this.store.set(key, hcId);
+        this.changed();
         return this.waitForHcReady(target, hcId, token, acquisition, hc);
       }),
     );
@@ -1135,12 +1778,20 @@ export class LivySessionManager implements ILivySessionManager {
       }
       const livySessionId = livyId(hc?.sessionId);
       const replId = livyId(hc?.replId);
+      if (this.sessions.get(sessionKey(target)) === acquisition) {
+        const previous = this.observations.get(sessionKey(target));
+        this.observe(
+          target,
+          state || "Starting",
+          livySessionId ?? previous?.livySessionId,
+          replId,
+        );
+      }
       if (
         livySessionId !== undefined &&
         replId !== undefined &&
         !HC_STARTING_STATES.has(state)
       ) {
-        this.hcRepls.set(hcId, { livySessionId, replId });
         return hcId;
       }
       if (state === "Idle") {
@@ -1198,6 +1849,8 @@ export class LivySessionManager implements ILivySessionManager {
               return undefined; // an empty answer: treat the session as gone
             }
             if (SESSION_READY_STATES.has(response.body.state)) {
+              if (this.sessions.get(key) === acquisition)
+                this.observe(target, response.body.state, persisted);
               return persisted;
             }
             if (!SESSION_DEAD_STATES.has(response.body.state)) {
@@ -1227,6 +1880,7 @@ export class LivySessionManager implements ILivySessionManager {
       if (this.store.get(key) === persisted) {
         this.store.set(key, undefined);
         this.clearSetupState(target, persisted);
+        this.observe(target, "Starting");
       }
     }
 
@@ -1258,6 +1912,7 @@ export class LivySessionManager implements ILivySessionManager {
       }
       this.throwIfSuperseded(target, acquisition);
       this.store.set(key, sessionId);
+      this.observe(target, session.state ?? "Starting", sessionId);
       return this.waitForSessionReady(target, sessionId, token, acquisition);
     });
   }
@@ -1283,6 +1938,9 @@ export class LivySessionManager implements ILivySessionManager {
         session = response.body;
       } catch (cause) {
         throw this.sessionStartError(cause, target);
+      }
+      if (this.sessions.get(sessionKey(target)) === acquisition) {
+        this.observe(target, session.state, sessionId);
       }
       if (SESSION_READY_STATES.has(session.state)) {
         return sessionId;
@@ -1424,7 +2082,8 @@ export class LivySessionManager implements ILivySessionManager {
         this.store.set(key, undefined);
         this.clearSetupState(target, sessionId);
       }
-      this.hcRepls.delete(sessionId);
+      this.observations.delete(key);
+      this.changed();
     }
     const detail =
       cause instanceof Error ? cause.message.split(" Next step:")[0] : "";
@@ -1488,7 +2147,19 @@ export class LivySessionManager implements ILivySessionManager {
     }
   }
 
+  private checkAccount(target: SessionTarget): void {
+    if (target.accountKey !== this.accountKey) {
+      throw new LivyError("The account changed during the Livy operation.", {
+        operation: "use Livy session",
+        entity: hostEntity(target),
+        kind: "cancelled",
+        remediation: "Check the active account and host, then retry.",
+      });
+    }
+  }
+
   private throwIfCancelled(token: CancelToken, target: SessionTarget): void {
+    this.checkAccount(target);
     if (token.isCancellationRequested) {
       throw this.cancelledError(target);
     }
@@ -1568,7 +2239,8 @@ function sessionKey(target: SessionTarget): string {
       : `/notebook-${createHash("sha256").update(target.sessionScope).digest("hex")}`;
   const prefix =
     target.mode === "highConcurrency" ? "livy-hc-session" : "livy-session";
-  return `${prefix}/${target.tenantId}/${target.workspaceId}/${target.lakehouseId}${environment}${scope}`;
+  const account = target.accountKey ? `/account-${target.accountKey}` : "";
+  return `${prefix}/${target.tenantId}/${target.workspaceId}/${target.lakehouseId}${environment}${scope}${account}`;
 }
 
 /**
@@ -1620,21 +2292,6 @@ function sessionRequestBody(target: LivyTarget): Record<string, unknown> {
   };
 }
 
-/**
- * A Livy session or statement ID as a URL path segment: a non-negative
- * integer or a GUID-like token (letters, digits, dashes, as for batch IDs).
- * Undefined when absent or unsafe to put in a path.
- */
-export function livyId(value: unknown): string | undefined {
-  const text =
-    typeof value === "number" && Number.isInteger(value) && value >= 0
-      ? String(value)
-      : typeof value === "string"
-        ? value.trim()
-        : "";
-  return /^[0-9A-Za-z-]+$/.test(text) ? text : undefined;
-}
-
 /** " Response fields: a, b." — names only, never values (they may hold IDs). */
 function responseKeys(body: unknown): string {
   if (typeof body !== "object" || body === null) {
@@ -1678,8 +2335,4 @@ export function sessionDiagnostics(session: {
   }
   const text = [...new Set(texts)].join(" | ");
   return text.length === 0 ? undefined : text.slice(0, 500);
-}
-
-function livyBase(target: LivyTarget): string {
-  return `/workspaces/${target.workspaceId}/lakehouses/${target.lakehouseId}/livyapi/versions/${LIVY_API_VERSION}`;
 }

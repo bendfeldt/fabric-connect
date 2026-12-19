@@ -52,6 +52,7 @@ test("real execution consumers preserve failures and render hints separately acr
       },
       workspace: {
         onDidChangeNotebookDocument: disposable,
+        onDidSaveTextDocument: disposable,
         openTextDocument: async uri => uri === notebookUri
           ? { ...document, uri, getText: () => source }
           : document

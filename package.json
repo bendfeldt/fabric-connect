@@ -221,6 +221,26 @@
         "title": "Fabric: Show Livy Sessions"
       },
       {
+        "command": "fabric-connect.sessions.refresh",
+        "title": "Refresh Sessions",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "fabric-connect.sessions.join",
+        "title": "Join",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "fabric-connect.sessions.terminate",
+        "title": "Terminate",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "fabric-connect.sessions.release",
+        "title": "Release current REPL",
+        "icon": "$(debug-disconnect)"
+      },
+      {
         "command": "fabric-connect.pythonModules",
         "title": "Fabric: Python Modules (Local, Wheel, or Remote)",
         "icon": "$(edit)"
@@ -450,6 +470,22 @@
       ],
       "commandPalette": [
         {
+          "command": "fabric-connect.sessions.refresh",
+          "when": "false"
+        },
+        {
+          "command": "fabric-connect.sessions.join",
+          "when": "false"
+        },
+        {
+          "command": "fabric-connect.sessions.terminate",
+          "when": "false"
+        },
+        {
+          "command": "fabric-connect.sessions.release",
+          "when": "false"
+        },
+        {
           "command": "fabric-connect.explorer.copyId",
           "when": "false"
         },
@@ -564,6 +600,11 @@
       ],
       "view/title": [
         {
+          "command": "fabric-connect.sessions.refresh",
+          "when": "view == fabricConnect.sessions",
+          "group": "navigation"
+        },
+        {
           "command": "fabric-connect.explorer.refresh",
           "when": "view == fabricConnect.explorer",
           "group": "navigation"
@@ -590,6 +631,21 @@
         }
       ],
       "view/item/context": [
+        {
+          "command": "fabric-connect.sessions.join",
+          "when": "view == fabricConnect.sessions && viewItem =~ /\\bjoin\\b/",
+          "group": "inline@1"
+        },
+        {
+          "command": "fabric-connect.sessions.release",
+          "when": "view == fabricConnect.sessions && viewItem =~ /\\brelease\\b/",
+          "group": "inline@2"
+        },
+        {
+          "command": "fabric-connect.sessions.terminate",
+          "when": "view == fabricConnect.sessions && viewItem =~ /\\bterminate\\b/",
+          "group": "inline@3"
+        },
         {
           "command": "fabric-connect.explorer.pullItem",
           "when": "view == fabricConnect.explorer && viewItem =~ /fabricItem/",
@@ -894,6 +950,10 @@
         {
           "id": "fabricConnect.lakehouses",
           "name": "Lakehouses"
+        },
+        {
+          "id": "fabricConnect.sessions",
+          "name": "Sessions"
         }
       ],
       "explorer": [
