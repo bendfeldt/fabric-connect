@@ -43,6 +43,8 @@ export type ServiceTarget =
   | { readonly kind: "arm" };
 
 export interface FabricRequestOptions {
+  /** Checked before authorization and again before dispatch on every attempt. */
+  readonly isCurrent?: () => boolean;
   readonly method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   /** Path relative to the API base, e.g. `/workspaces/{id}/lakehouses`. */
   readonly path: string;

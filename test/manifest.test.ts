@@ -45,6 +45,49 @@ const manifest = JSON.parse(
   };
 };
 
+test("Session mode can still be changed inline and from the palette", () => {
+  const command = "fabric-connect.sessionMode";
+  assert.ok(
+    manifest.contributes.commands.some((entry) => entry.command === command),
+  );
+  assert.ok(
+    manifest.contributes.menus["view/item/context"].some(
+      (entry) =>
+        entry.command === command &&
+        entry.group?.startsWith("inline") &&
+        entry.when ===
+          "view == fabricConnect.configuration && viewItem == fabricConfigSessionMode",
+    ),
+  );
+});
+
+test("Sessions contributes refresh and contextual Join, release and termination actions", () => {
+  const menus = manifest.contributes.menus;
+  assert.ok(
+    menus["view/title"].some(
+      (entry) =>
+        entry.command === "fabric-connect.sessions.refresh" &&
+        entry.when === "view == fabricConnect.sessions",
+    ),
+  );
+  for (const action of ["join", "release", "terminate"]) {
+    const command = `fabric-connect.sessions.${action}`;
+    assert.ok(
+      menus["view/item/context"].some(
+        (entry) =>
+          entry.command === command &&
+          entry.when?.includes("view == fabricConnect.sessions") &&
+          entry.when.includes(`\\b${action}\\b`),
+      ),
+    );
+    assert.ok(
+      menus.commandPalette.some(
+        (entry) => entry.command === command && entry.when === "false",
+      ),
+    );
+  }
+});
+
 interface Recorded {
   commands: string[];
   serializers: string[];
@@ -348,6 +391,7 @@ test("a Fabric Activity Bar container holds the views, next to the Explorer's", 
       "fabricConnect.configuration",
       "fabricConnect.repo",
       "fabricConnect.lakehouses",
+      "fabricConnect.sessions",
     ],
   );
   assert.deepEqual(

@@ -31,6 +31,7 @@ function memoryStore(initial: Record<string, string> = {}): SessionStore & {
   const data = new Map(Object.entries(initial));
   return {
     data,
+    keys: () => data.keys(),
     get: (key) => data.get(key),
     set: (key, value) => {
       if (value === undefined) {
@@ -79,6 +80,65 @@ function manager(
     sleep: async () => undefined,
   });
 }
+
+test("the extension manager never reads, adopts or deletes legacy sessions while identity is unavailable", async () => {
+  const base = `${TARGET.tenantId}/${TARGET.workspaceId}/${TARGET.lakehouseId}`;
+  const legacy = memoryStore({
+    [`livy-session/${base}`]: "legacy",
+    [`livy-hc-session/${base}`]: "old-handle",
+  });
+  const touched: string[] = [];
+  const store: SessionStore = {
+    get: (key) => {
+      touched.push(key);
+      return legacy.get(key);
+    },
+    set: (key, value) => {
+      touched.push(key);
+      legacy.set(key, value);
+    },
+  };
+  const api = scriptedApi([
+    [/POST .*\/sessions$/, () => ({ id: "fresh", state: "idle" })],
+    [/GET .*\/sessions\/fresh$/, () => ({ id: "fresh", state: "idle" })],
+  ]);
+  const options = { requireAccount: true, pollIntervalMs: 0 };
+  const livy = new LivySessionManager(api, store, options);
+  async function blocked() {
+    assert.equal(livy.hasSession(TARGET), false);
+    assert.equal(livy.snapshot(TARGET, "highConcurrency").hcId, undefined);
+    await assert.rejects(
+      livy.execute(TARGET, "1", "pyspark", NEVER_CANCELLED),
+      /Sign in/i,
+    );
+    await assert.rejects(
+      livy.restartSession(TARGET, NEVER_CANCELLED),
+      /Sign in/i,
+    );
+    await assert.rejects(
+      livy.startSession(TARGET, NEVER_CANCELLED),
+      /Sign in/i,
+    );
+    await assert.rejects(
+      livy.stopSession(TARGET, "highConcurrency"),
+      /Sign in/i,
+    );
+    await assert.rejects(livy.stopSessionById(TARGET, "legacy"), /Sign in/i);
+    assert.throws(() => livy.forgetLocal(TARGET, "isolated"), /Sign in/i);
+    assert.deepEqual(touched, []);
+    assert.deepEqual(api.calls, []);
+  }
+  await blocked();
+  livy.identityChanged("signed-in-account");
+  assert.equal(livy.hasSession(TARGET), false);
+  await livy.startSession(TARGET, NEVER_CANCELLED);
+  assert.equal(livy.snapshot(TARGET).livySessionId, "fresh");
+  assert.ok(touched.every((key) => key.includes("/account-")));
+  assert.equal(legacy.data.get(`livy-session/${base}`), "legacy");
+  livy.identityChanged(undefined);
+  touched.length = api.calls.length = 0;
+  await blocked();
+});
 
 test("notebooks on one host keep independent sessions and stop independently", async () => {
   const api = recoveryApi(() => undefined);
@@ -1482,6 +1542,533 @@ test("stopping our compute-host session by ID forgets it when the host has an En
   assert.equal([...store.data.values()][0], "9");
 });
 
+for (const mode of ["isolated", "highConcurrency"] as const) {
+  test(`linked ${mode} reconnect is GET-only, scope-bound and routes the next Run to that exact REPL`, async () => {
+    const hc = mode === "highConcurrency";
+    const store = memoryStore();
+    let repl = "repl-a";
+    let state = "idle";
+    const handle = () => ({
+      id: "handle",
+      sessionId: "mine",
+      replId: repl,
+      state: "Idle",
+    });
+    const api = scriptedApi([
+      [/POST .*\/highConcurrencySessions$/, handle],
+      [/GET .*\/highConcurrencySessions\/handle$/, handle],
+      [/POST .*\/sessions$/, () => ({ id: "mine", state })],
+      [/GET .*\/sessions\/mine$/, () => ({ id: "mine", state })],
+      [
+        /GET .*\/livySessions$/,
+        () => ({
+          value: [
+            {
+              livyId: "mine",
+              jobType: "SparkSession",
+              state: "InProgress",
+              isHighConcurrency: hc,
+            },
+            { livyId: "other", jobType: "SparkSession", state: "InProgress" },
+          ],
+        }),
+      ],
+      [/POST .*\/statements$/, () => ({ id: 3 })],
+      [
+        /GET .*\/statements\/3$/,
+        () => ({ state: "available", output: { status: "ok" } }),
+      ],
+    ]);
+    const livy = new LivySessionManager(api, store, {
+      sessionMode: () => mode,
+      pollIntervalMs: 0,
+    });
+    const target = { ...TARGET, sessionScope: "/private/notebook" };
+    livy.identityChanged("one");
+    await livy.startSession(target, NEVER_CANCELLED);
+    const [key] = store.data.keys();
+    store.data.set(key.split("/account-")[0], "other");
+    store.data.set(key.replace("/notebook-", "/bad-"), "other");
+    store.data.set(key.replace(TARGET.tenantId, "different"), "other");
+    const read: string[] = [];
+    store.get = (k) => {
+      read.push(k);
+      return store.data.get(k);
+    };
+    api.calls.length = 0;
+    livy.identityChanged("two");
+    assert.equal((await livy.linkedSessions(target)).rows.length, 0);
+    assert.equal(api.calls.length, 0);
+    assert.ok(!read.includes(key));
+    livy.identityChanged("one");
+    const [sibling] = (await livy.linkedSessions(TARGET)).rows;
+    assert.ok(sibling.joinBlocked);
+    assert.ok(!JSON.stringify(sibling).includes("/private/"));
+    await assert.rejects(livy.reconnect(TARGET, sibling, () => true));
+    const { rows } = await livy.linkedSessions(target);
+    assert.deepEqual(
+      rows.map((row) => row.livyId),
+      ["mine"],
+    );
+    assert.equal(rows[0].joinBlocked, undefined);
+    if (hc) repl = "repl-b";
+    else state = "busy";
+    await assert.rejects(livy.reconnect(target, rows[0], () => true));
+    assert.equal(livy.snapshot(target).state, "Saved (unverified)");
+    repl = "repl-a";
+    state = "idle";
+    await livy.reconnect(target, rows[0], () => true);
+    assert.ok(
+      api.calls.every(
+        (call) => call.method === "GET" && !call.path.includes("other"),
+      ),
+    );
+    assert.ok(
+      read.every(
+        (k) =>
+          k !== key.split("/account-")[0] &&
+          !k.includes("different") &&
+          !k.includes("/bad-"),
+      ),
+    );
+    assert.equal((await livy.linkedSessions(target)).rows[0].current, true);
+    await livy.execute(target, "1", "pyspark", NEVER_CANCELLED);
+    assert.deepEqual(
+      api.calls
+        .filter((call) => call.method === "POST")
+        .map((call) => call.path.split("/2023-12-01/")[1]),
+      [
+        hc
+          ? "highConcurrencySessions/mine/repls/repl-a/statements"
+          : "sessions/mine/statements",
+      ],
+    );
+  });
+}
+
+test("Join rejects changed generations, duplicate isolated links, unknown setup, and different attached mode", async () => {
+  const store = memoryStore();
+  let mode: "isolated" | "highConcurrency" = "isolated";
+  let remote = true;
+  const handle = {
+    id: "hc",
+    sessionId: "shared",
+    replId: "repl",
+    state: "Idle",
+  };
+  const api = scriptedApi([
+    [/POST .*\/sessions$/, () => ({ id: "mine", state: "idle" })],
+    [/GET .*\/sessions\/mine$/, () => ({ id: "mine", state: "idle" })],
+    [/POST .*\/highConcurrencySessions$/, () => handle],
+    [/GET .*\/highConcurrencySessions\/hc$/, () => handle],
+    [
+      /GET .*\/livySessions$/,
+      () => ({
+        value: [
+          {
+            livyId: "mine",
+            state: "InProgress",
+            jobType: "SparkSession",
+            isHighConcurrency: false,
+          },
+        ],
+      }),
+    ],
+  ]);
+  const manager = new LivySessionManager(api, store, {
+    sessionMode: () => mode,
+    remoteModules: () => remote,
+  });
+  manager.identityChanged("one");
+  await manager.startSession(TARGET, NEVER_CANCELLED);
+  const [key] = store.data.keys();
+  const duplicate = key.replace(
+    "/account-",
+    `/notebook-${"a".repeat(64)}/account-`,
+  );
+  manager.identityChanged("one");
+  const [selection] = (await manager.linkedSessions(TARGET)).rows;
+  api.calls.length = 0;
+  const join = () => manager.reconnect(TARGET, selection, () => true);
+  store.set(duplicate, "mine");
+  await assert.rejects(join());
+  store.set(duplicate, undefined);
+  store.set(`${key}/setup-state`, "unverified");
+  await assert.rejects(join());
+  store.set(`${key}/setup-state`, undefined);
+  remote = false;
+  await assert.rejects(join());
+  remote = true;
+  manager.identityChanged("two");
+  manager.identityChanged("one");
+  await assert.rejects(join());
+  assert.ok(api.calls.every((call) => call.method === "GET"));
+  mode = "highConcurrency";
+  await manager.startSession(TARGET, NEVER_CANCELLED);
+  mode = "isolated";
+  const [row] = (await manager.linkedSessions(TARGET)).rows;
+  assert.match(row.joinBlocked!, /stop or release/i);
+  assert.equal(manager.snapshot(TARGET, "highConcurrency").hcId, "hc");
+});
+
+test("catalog verifies only linked Spark activity, distinguishes pending and incomplete, and blocks ambiguous Join", async () => {
+  const store = memoryStore();
+  let tenant = TARGET.tenantId;
+  const states: Record<string, string> = {
+    idle: "idle",
+    busy: "busy",
+    cancelling: "shutting_down",
+    dead: "dead",
+    unknown: "unrecognized",
+    mismatch: "idle",
+    ambiguous: "idle",
+  };
+  const rows = [
+    ...Object.keys(states).map((livyId) => ({
+      livyId,
+      jobType: "SparkSession",
+      state: "InProgress",
+    })),
+    { livyId: "pending", jobType: "SparkSession", state: "NotStarted" },
+    { livyId: "batch", jobType: "SparkBatch", state: "InProgress" },
+    { livyId: "ended", jobType: "SparkSession", state: "Succeeded" },
+    { livyId: "hidden", jobType: "SparkSession", state: "InProgress" },
+  ];
+  let broken = true;
+  const api = scriptedApi([
+    [/POST .*\/sessions$/, () => ({ id: "idle", state: "idle" })],
+    [
+      /GET .*\/livySessions$/,
+      () => ({ value: rows.slice(0, 2), continuationToken: "next" }),
+    ],
+    [
+      /GET .*\/livySessions\?continuationToken=next$/,
+      () => (broken ? new Error("failed page") : { value: rows.slice(2) }),
+    ],
+    [
+      /GET .*\/sessions\/\w+$/,
+      ({ path }) => {
+        const id = path.split("/").at(-1)!;
+        return { id: id === "mismatch" ? "hidden" : id, state: states[id] };
+      },
+    ],
+  ]);
+  const manager = new LivySessionManager(api, store, {
+    activeTenant: () => tenant,
+  });
+  manager.identityChanged("one");
+  await manager.startSession(TARGET, NEVER_CANCELLED);
+  manager.identityChanged("one");
+  const [key] = store.data.keys();
+  rows
+    .slice(1, -1)
+    .forEach(({ livyId }, i) =>
+      store.set(
+        key.replace(
+          "/account-",
+          `/notebook-${String(i).padStart(64, "0")}/account-`,
+        ),
+        livyId,
+      ),
+    );
+  api.calls.length = 0;
+  tenant = "other";
+  assert.equal((await manager.linkedSessions(TARGET)).rows.length, 0);
+  assert.equal(api.calls.length, 0);
+  tenant = TARGET.tenantId;
+  await assert.rejects(manager.linkedSessions(TARGET), /Failed to list/);
+  broken = false;
+  const result = await manager.linkedSessions(TARGET);
+  assert.equal(result.incomplete, true);
+  assert.deepEqual(
+    result.rows.map((row) => row.activity),
+    ["Idle", "Busy", "Idle", "Pending"],
+  );
+  assert.ok(result.rows.every((row) => row.joinBlocked));
+  assert.match(result.rows[0].joinBlocked!, /compatibility/);
+  assert.ok(
+    api.calls.every(
+      (call) =>
+        call.method === "GET" &&
+        !/\/(pending|batch|ended|hidden)$/.test(call.path),
+    ),
+  );
+});
+
+test("an invalidated catalog read never fetches the next attempt after 429", async () => {
+  const store = memoryStore();
+  let visible = true;
+  let reads = 0;
+  const api = new FabricApiClient(
+    { getToken: async () => "" },
+    {
+      fetchFn: async (url) => {
+        if (String(url).endsWith("/livySessions")) {
+          reads++;
+          return new Response("{}", { status: 429 });
+        }
+        return new Response(JSON.stringify({ id: "mine", state: "idle" }), {
+          headers: { "content-type": "application/json" },
+        });
+      },
+      sleep: async () => {
+        visible = false;
+      },
+    },
+  );
+  const livy = manager(api, store);
+  livy.identityChanged("one");
+  await livy.startSession(TARGET, NEVER_CANCELLED);
+  await assert.rejects(livy.linkedSessions(TARGET, () => visible));
+  assert.equal(reads, 1);
+});
+
+test("a direct isolated DELETE tolerates local detach, but never retries under another account", async () => {
+  const store = memoryStore();
+  let deletes = 0;
+  const api = new FabricApiClient(
+    { getToken: async () => "" },
+    {
+      fetchFn: async (_, init) => {
+        if (init?.method === "DELETE") {
+          deletes++;
+          return new Response("{}", { status: 429 });
+        }
+        return new Response(JSON.stringify({ id: "mine", state: "idle" }), {
+          headers: { "content-type": "application/json" },
+        });
+      },
+      sleep: async () => livy.identityChanged("two"),
+    },
+  );
+  const livy = manager(api, store);
+  livy.identityChanged("one");
+  await livy.startSession(TARGET, NEVER_CANCELLED);
+  await assert.rejects(livy.stopSession(TARGET));
+  assert.equal(deletes, 1);
+});
+
+test("a full live catalog reserves and rotates pending confirmation GETs without displacing Current", async () => {
+  const store = memoryStore();
+  const ids = ["current", "stopping", "gone"];
+  const reads: string[] = [];
+  const livy = manager(
+    {
+      async request<T>({ method, path }: FabricRequestOptions) {
+        if (method === "DELETE") return { status: 202, body: undefined as T };
+        if (path.endsWith("/livySessions")) {
+          const value = ids.map((livyId) => ({
+            livyId,
+            jobType: "SparkSession",
+            state: "InProgress",
+            isHighConcurrency: false,
+          }));
+          return { status: 200, body: { value } as T };
+        }
+        const id = method === "POST" ? "current" : path.split("/").at(-1)!;
+        reads.push(id);
+        if (id === "gone" && !ids.includes(id))
+          throw new FabricApiError("Gone", { operation: "check", status: 404 });
+        return { status: 200, body: { id, state: "idle" } as T };
+      },
+    },
+    store,
+  );
+  livy.identityChanged("one");
+  await livy.startSession(TARGET, NEVER_CANCELLED);
+  const [key] = store.data.keys();
+  const sibling = (i: number) =>
+    key.replace(
+      "/account-",
+      `/notebook-${String(i).padStart(64, "0")}/account-`,
+    );
+  store.set(sibling(0), "stopping");
+  store.set(sibling(1), "gone");
+  const selection = await livy.linkedSessions(TARGET);
+  for (const row of selection.rows.slice(1))
+    await assert.rejects(
+      livy.terminateLinked(TARGET, row, () => true),
+      /accepted/,
+    );
+  ids.splice(1);
+  for (let i = 0; i < 32; i++) {
+    ids.push(`live-${i}`);
+    store.set(sibling(i + 2), `live-${i}`);
+  }
+  const seen = new Set<string>();
+  for (let pass = 0; pass < 2; pass++) {
+    reads.length = 0;
+    const result = await livy.linkedSessions(TARGET);
+    assert.ok(result.rows[0].current);
+    assert.ok(
+      result.rows.some((row) => row.livyId === "stopping" && row.stopPending),
+    );
+    assert.ok(reads.length <= 32);
+    reads.forEach((id) => seen.add(id));
+  }
+  assert.ok(seen.has("gone"));
+  assert.ok(ids.every((id) => seen.has(id)));
+  assert.equal(store.get(sibling(1)), undefined);
+  assert.equal(store.get(sibling(0)), "stopping");
+});
+
+test("verification budget advances beyond expired handles while the active HC link stays visible", async () => {
+  const store = memoryStore();
+  const handle = (id: string) => ({
+    id,
+    state: "Idle",
+    sessionId: id + "-livy",
+    replId: "r",
+  });
+  const api = scriptedApi([
+    [/POST .*\/highConcurrencySessions$/, () => handle("active")],
+    [/GET .*\/highConcurrencySessions\/expired-/, () => ({ state: "Dead" })],
+    [
+      /GET .*\/highConcurrencySessions\//,
+      ({ path }) => handle(path.split("/").at(-1)!),
+    ],
+    [
+      /GET .*\/livySessions$/,
+      () => ({
+        value: ["active", "last"].map((id) => ({
+          livyId: id + "-livy",
+          jobType: "SparkSession",
+          state: "InProgress",
+          isHighConcurrency: true,
+        })),
+      }),
+    ],
+    [
+      /GET .*\/sessions\//,
+      ({ path }) => ({ id: path.split("/").at(-1), state: "idle" }),
+    ],
+  ]);
+  const livy = new LivySessionManager(api, store, {
+    sessionMode: () => "highConcurrency",
+  });
+  livy.identityChanged("one");
+  await livy.startSession(TARGET, NEVER_CANCELLED);
+  const [key] = store.data.keys();
+  for (let i = 0; i <= 32; i++)
+    store.set(
+      key.replace(
+        "/account-",
+        `/notebook-${String(i).padStart(64, "0")}/account-`,
+      ),
+      i === 32 ? "last" : `expired-${i}`,
+    );
+  for (let pass = 0; pass < 2; pass++) {
+    api.calls.length = 0;
+    const { rows, incomplete } = await livy.linkedSessions(TARGET);
+    assert.equal(incomplete, true);
+    assert.equal(rows[0].current, true);
+    assert.ok(
+      api.calls.filter((call) =>
+        call.path.includes("/highConcurrencySessions/"),
+      ).length <= 32,
+    );
+    assert.equal(
+      rows.some((row) => row.hcId === "last"),
+      pass === 1,
+    );
+  }
+});
+
+test("HC sibling handles collapse to one row and an expired current handle cannot fall back to a sibling", async () => {
+  const store = memoryStore();
+  let expired = false;
+  const api = scriptedApi([
+    [
+      /POST .*\/highConcurrencySessions$/,
+      () => ({ id: "active", state: "Idle", sessionId: "shared", replId: "a" }),
+    ],
+    [
+      /GET .*\/highConcurrencySessions\/active$/,
+      () =>
+        expired
+          ? { id: "active", state: "Dead" }
+          : { id: "active", state: "Idle", sessionId: "shared", replId: "a" },
+    ],
+    [
+      /GET .*\/highConcurrencySessions\/sibling$/,
+      () => ({
+        id: "sibling",
+        state: "Idle",
+        sessionId: "shared",
+        replId: "b",
+      }),
+    ],
+    [
+      /GET .*\/livySessions$/,
+      () => ({
+        value: [
+          {
+            livyId: "shared",
+            jobType: "SparkSession",
+            state: "InProgress",
+            isHighConcurrency: true,
+          },
+        ],
+      }),
+    ],
+    [/GET .*\/sessions\/shared$/, () => ({ id: "shared", state: "idle" })],
+  ]);
+  const manager = new LivySessionManager(api, store, {
+    sessionMode: () => "highConcurrency",
+  });
+  manager.identityChanged("one");
+  await manager.startSession(TARGET, NEVER_CANCELLED);
+  const [key] = store.data.keys();
+  store.set(
+    key.replace("/account-", `/notebook-${"a".repeat(64)}/account-`),
+    "sibling",
+  );
+  manager.identityChanged("one");
+  api.calls.length = 0;
+  const { rows } = await manager.linkedSessions(TARGET);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].hcId, "active");
+  assert.equal(
+    api.calls.filter((call) => call.path.endsWith("/sessions/shared")).length,
+    1,
+  );
+  expired = true;
+  await assert.rejects(manager.reconnect(TARGET, rows[0], () => true));
+  const [sibling] = (await manager.linkedSessions(TARGET)).rows;
+  assert.ok(sibling.joinBlocked);
+  assert.equal(sibling.current, false);
+  assert.equal(store.get(key), "active");
+  assert.ok(api.calls.every((call) => call.method === "GET"));
+});
+
+test("monitoring follows host pagination, preserving sharing and rejecting invalid IDs", async () => {
+  const api = scriptedApi([
+    [
+      /livySessions$/,
+      () => ({
+        value: [
+          { livyId: "a", isHighConcurrency: true },
+          { livyId: "../other" },
+        ],
+        continuationToken: "a+b",
+      }),
+    ],
+    [
+      /livySessions\?continuationToken=a%2Bb$/,
+      () => ({ value: [{ livyId: "b", isHighConcurrency: false }] }),
+    ],
+  ]);
+  assert.deepEqual(
+    await listLivySessions(api, TARGET).then((rows) =>
+      rows.map((row) => [row.livyId, row.isHighConcurrency]),
+    ),
+    [
+      ["a", true],
+      ["b", false],
+    ],
+  );
+});
+
 test("listLivySessions maps the monitoring API and skips entries without IDs", async () => {
   const api = scriptedApi([
     [
@@ -2513,6 +3100,94 @@ function hcManager(
     sessionMode: () => "highConcurrency",
   });
 }
+
+test("stopping shared Livy clears every matching notebook and setup, not other hosts", async () => {
+  const { api } = hcApi();
+  const store = memoryStore();
+  const livy = hcManager(
+    {
+      request: async <T>(options: FabricRequestOptions) =>
+        options.method === "DELETE" && options.path.endsWith("/sessions/livy-1")
+          ? { status: 200, body: {} as T }
+          : api.request<T>(options),
+    },
+    store,
+  );
+  const other = { ...TARGET, lakehouseId: "other" };
+  for (const target of [TARGET, { ...TARGET, sessionScope: "A" }, other]) {
+    await livy.execute(
+      target,
+      "x",
+      "pyspark",
+      NEVER_CANCELLED,
+      undefined,
+      "user",
+      { key: "setup", createStatements: async function* () {} },
+    );
+  }
+  assert.equal(store.data.size, 6);
+  await livy.stopSessionById(TARGET, "livy-1");
+  assert.equal(store.data.size, 2);
+  assert.ok(livy.hasSession(other));
+});
+
+test("a delayed shared stop cannot forget a replacement, even when Fabric reports the same underlying ID", async () => {
+  const { api } = hcApi();
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const store = memoryStore();
+  const livy = hcManager(
+    {
+      request: async <T>(options: FabricRequestOptions) => {
+        if (
+          options.method === "DELETE" &&
+          options.path.endsWith("/sessions/livy-1")
+        ) {
+          await pending;
+          return { status: 200, body: {} as T };
+        }
+        return api.request<T>(options);
+      },
+    },
+    store,
+  );
+  await livy.startSession(TARGET, NEVER_CANCELLED);
+  const stopping = livy.stopSessionById(TARGET, "livy-1");
+  await livy.restartSession(TARGET, NEVER_CANCELLED);
+  finish();
+  await stopping;
+  assert.equal(livy.snapshot(TARGET).hcId, "hc-2");
+  const fresh = hcManager(api, store);
+  const saved = fresh.snapshot(TARGET);
+  assert.equal(saved.state, "Saved (unverified)");
+  assert.equal(saved.hcId, "hc-2");
+  assert.equal(saved.livySessionId, undefined);
+  await fresh.startSession(TARGET, NEVER_CANCELLED);
+  assert.equal(fresh.snapshot(TARGET).livySessionId, "livy-1");
+  assert.equal(fresh.snapshot(TARGET).replId, "repl-hc-2");
+});
+
+test("shared stop reconciles a known HC mapping after readiness failed with a saved handle", async () => {
+  const { api } = hcApi({
+    get: () => ({ state: "Idle", sessionId: "livy-1" }),
+  });
+  const store = memoryStore();
+  const livy = hcManager(
+    {
+      request: async <T>(options: FabricRequestOptions) =>
+        options.method === "DELETE"
+          ? { status: 200, body: {} as T }
+          : api.request<T>(options),
+    },
+    store,
+  );
+  await assert.rejects(livy.startSession(TARGET, NEVER_CANCELLED), /missing/);
+  assert.equal(livy.hasSession(TARGET), true);
+  await livy.stopSessionById(TARGET, "livy-1");
+  assert.equal(livy.hasSession(TARGET), false);
+});
 
 test("high concurrency packs notebooks and files into one tag, one acquire at a time", async () => {
   const { api, log } = hcApi();

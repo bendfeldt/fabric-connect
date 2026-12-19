@@ -12,9 +12,7 @@
  * - Session mode: Isolated (a Livy session per notebook) or High
  *   concurrency (one shared Spark session, a REPL per notebook); change it.
  *
- * The rows only show state kept by `SignInManager` and `ComputeConnection`
- * (both in the gitignored `.fabric/local.json`); every action runs their
- * existing commands.
+ * Session details use the same local observation as the status bar.
  */
 
 import * as vscode from "vscode";
@@ -26,13 +24,19 @@ import {
 import type { SessionMode } from "../core/livySessionManager";
 import type { ModulesDescription } from "../core/moduleStaging";
 import type { SignInManager } from "./signIn";
+import {
+  describeHost,
+  sessionDetails,
+  stopLabel,
+  type SessionDisplay,
+} from "./sessionControls";
 
 type Node =
   | { kind: "account" }
   | { kind: "tenant" }
   | { kind: "compute"; profile: ComputeProfile | undefined; error?: string }
   | { kind: "modules"; description: ModulesDescription }
-  | { kind: "sessionMode"; mode: SessionMode }
+  | { kind: "sessionMode" }
   | {
       kind: "variableLibrary";
       library: { name: string; variableCount: number } | undefined;
@@ -44,6 +48,7 @@ type Node =
       icon: string;
       contextValue?: string;
       tooltip?: string;
+      command?: vscode.Command;
     };
 
 export class ConfigurationView
@@ -51,6 +56,13 @@ export class ConfigurationView
 {
   private readonly changed = new vscode.EventEmitter<Node | undefined>();
   readonly onDidChangeTreeData = this.changed.event;
+  private readonly sessionNode: Node = { kind: "sessionMode" };
+  private display: SessionDisplay = { reason: "Resolving host…" };
+
+  updateSession(display: SessionDisplay): void {
+    this.display = display;
+    this.changed.fire(this.sessionNode);
+  }
 
   constructor(
     private readonly signIn: SignInManager,
@@ -146,18 +158,20 @@ export class ConfigurationView
         return item;
       }
       case "sessionMode": {
-        const shared = node.mode === "highConcurrency";
-        const item = new vscode.TreeItem("Session mode", none);
+        const shared = this.sessionMode() === "highConcurrency";
+        const item = new vscode.TreeItem(
+          "Session mode",
+          vscode.TreeItemCollapsibleState.Expanded,
+        );
+        item.id = "fabric-connect.configuration.sessionMode";
         item.description = shared ? "High concurrency" : "Isolated";
         item.tooltip = shared
           ? "Notebooks and files share one Spark session per host Lakehouse; each notebook runs in its own REPL."
           : "Each notebook runs in its own Livy session; files share one.";
         item.iconPath = new vscode.ThemeIcon(shared ? "layers" : "vm");
         item.contextValue = "fabricConfigSessionMode";
-        item.command = {
-          title: "Session Mode",
-          command: "fabric-connect.sessionMode",
-        };
+        item.tooltip +=
+          " Use the inline Session Mode action or the Command Palette to change mode.";
         return item;
       }
       case "variableLibrary": {
@@ -179,6 +193,10 @@ export class ConfigurationView
         item.iconPath = new vscode.ThemeIcon(node.icon);
         item.contextValue = node.contextValue;
         item.tooltip = node.tooltip;
+        item.command = node.command;
+        item.accessibilityInformation = {
+          label: [node.label, node.value].filter(Boolean).join(": "),
+        };
         return item;
       }
     }
@@ -217,9 +235,54 @@ export class ConfigurationView
         { kind: "tenant" },
         compute,
         { kind: "modules", description: await this.modules() },
-        { kind: "sessionMode", mode: this.sessionMode() },
+        this.sessionNode,
         { kind: "variableLibrary", library: this.variableLibrary() },
       ];
+    }
+    if (node.kind === "sessionMode") {
+      if (!this.signIn.current()) return [];
+      const display = this.display;
+      if ("reason" in display) {
+        return [
+          {
+            kind: "detail",
+            label: display.recovery?.title ?? "Host",
+            value: display.reason,
+            icon: "info",
+            command: display.recovery,
+            tooltip: display.reason,
+          },
+        ];
+      }
+      const details: Node[] = sessionDetails(display).map(([label, value]) => ({
+        kind: "detail",
+        label,
+        value,
+        icon: label === "Host" ? "database" : "info",
+        tooltip:
+          label === "Host" ? describeHost(display.host) : `${label}: ${value}`,
+      }));
+      const action = (label: string, command: string, icon: string): Node => ({
+        kind: "detail",
+        label,
+        value: "",
+        icon,
+        tooltip: `${label} · ${describeHost(display.host)}`,
+        command: { title: label, command, arguments: [display.version] },
+      });
+      details.push(
+        action(
+          "Show Livy Sessions",
+          "fabric-connect.showLivySessions",
+          "list-unordered",
+        ),
+      );
+      const stop = stopLabel(display.session);
+      if (stop)
+        details.push(
+          action(stop, "fabric-connect.stopLivySession", "debug-stop"),
+        );
+      return details;
     }
     if (node.kind !== "compute" || node.profile === undefined) {
       return [];

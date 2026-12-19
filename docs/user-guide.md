@@ -359,7 +359,7 @@ Session behavior:
   certain.
 - **Reattachment** — after a VS Code reload, the extension reconnects to
   an existing live session by saved ID rather than always starting a new
-  one. Reuse is keyed by tenant, workspace, Lakehouse and optional
+  one. Reuse is keyed by account, tenant, workspace, Lakehouse and optional
   Environment, plus the local notebook URI for notebooks. Notebook editor and
   source-cell commands for the same notebook share that isolated session;
   other notebooks and loose files do not. Loose files on the same target still
@@ -368,25 +368,60 @@ Session behavior:
   empty answer, or a session that has ended, such as `dead` or `killed`). If the saved session cannot be checked (another HTTP
   error, a network error), the run fails, the saved session is kept and no
   new one starts. Run again to retry; if it keeps failing, run
-  **`Fabric: Stop Livy Session`**, which drops the saved session even if
-  stopping it fails, so the next run starts a new one.
+  **`Fabric: Stop Livy Session`**. If the extension cannot verify an isolated
+  session, **Forget Locally** drops only the local reference. It does not
+  stop remote compute.
 - **Expired sessions** — a missing session (HTTP 404) or the specific
   HTTP 400 submission rejection reporting a matching terminal/dead session
   clears that local session reference. The failed code is not replayed.
   Your next run starts a fresh session; rerun setup code to restore
   in-memory variables, imports and temporary views.
 
+**Find your session.** Expand **Configuration → Session mode** to see the
+host, state and full session ID. The row starts expanded. In high-concurrency
+mode, the notebook's handle and REPL ID are distinct from the underlying
+Livy session ID. The separate session indicator beside the Livy host in
+the status bar shows a shorter summary. **No session** means this notebook
+or file runner has no tracked session, not that the host is empty. A saved
+ID after reload is not proof the session is still running.
+
+**Sessions pane.** Click the session indicator or use
+**`Fabric: Show Livy Sessions`**. Expand a session for details. The pane
+checks Fabric for live and pending interactive sessions linked to your
+account in this VS Code workspace on the current Lakehouse. It refreshes
+every 30 seconds while visible, backing off when throttled. If VS Code
+can't verify your account silently, automatic checks pause. Use **Refresh**
+to check again. Queued and starting sessions aren't ready to join.
+
+The pane isn't a history or a list of all compute on the Lakehouse. It
+excludes batches, finished sessions, sessions without a local link and
+IDs saved by older builds without an account. Use the Fabric monitoring
+hub to inspect work outside this scope, including older sessions that
+may still be running.
+
+**Join** reconnects the active notebook or file runner to its own compatible
+saved session. It doesn't start compute or run code. Open the original
+notebook with the same Environment and mode. Expand **Local link → Join**
+to see why a session isn't eligible. Join requires idle compute, Remote
+module mode and no saved module setup requiring verification. In
+high-concurrency mode you need
+that notebook's existing REPL handle, not just the shared Livy ID.
+Stop or release a different active session first.
+
+**Terminate** stops the selected session. Check the host and IDs before
+confirming. **Stopping a shared Livy
+session interrupts every notebook using it.** To leave other notebooks
+running, release only the current notebook's REPL instead.
+
 To end a session explicitly, run **`Fabric: Stop Livy Session`** with the
 notebook active; with no Fabric notebook active, it stops the session that
 plain files run on (the selected execution host).
 **`Fabric: Restart Livy Session`** replaces the notebook's session with a
-fresh one. **`Fabric: Show Livy Sessions`** lists the active sessions on the
-host Lakehouse (including ones left running by other windows) and stops the
-ones you pick.
+fresh one.
 
 **Session mode: high concurrency.** By default every notebook starts its
-own Livy session (**Isolated**). Run **`Fabric: Session Mode`** (or click
-_Session mode_ in the Configuration view) and pick **High concurrency** to
+own Livy session (**Isolated**). Run **`Fabric: Session Mode`** (or use the
+hover action on _Session mode_ in Configuration) and pick **High concurrency** to
 request shared Spark compute: each notebook, and the plain-file runner, gets its own
 [high-concurrency](https://learn.microsoft.com/en-us/fabric/data-engineering/high-concurrency-livy)
 REPL. With the same account, host Lakehouse, Environment and compatible library
@@ -722,7 +757,7 @@ not guarantee cleanup; see [Security and data](security.md).
 | `Fabric: Stop Livy Session`                           | Stop the active notebook's (or execution host's) Livy session  |
 | `Fabric: Restart Livy Session`                        | Replace the session with a fresh one                           |
 | `Fabric: Session Mode (Isolated or High Concurrency)` | One session per notebook, or a shared high-concurrency session |
-| `Fabric: Show Livy Sessions`                          | List active sessions on the host Lakehouse; stop selected ones |
+| `Fabric: Show Livy Sessions`                          | Open Sessions to inspect, reconnect or terminate               |
 | `Fabric: Run File on Fabric`                          | Run the active (or selected) Python/SQL/Scala/R file           |
 | `Fabric: Run Selection on Fabric`                     | Run the selection or current line                              |
 | `Fabric: Run Spark Job Definition`                    | Run a local `*.SparkJobDefinition` folder as a Livy batch      |

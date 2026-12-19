@@ -183,10 +183,11 @@ execution host)`. It tells you which Lakehouse the notebook runs on:
    only that cell in the git diff.
 
 Session commands: **Fabric: Restart Livy Session** (fresh session),
-**Fabric: Stop Livy Session**, and **Fabric: Show Livy Sessions** (lists
-active sessions on the host Lakehouse — including ones another window left
-running — and stops the ones you pick). Sessions also stop on their own
-when idle.
+**Fabric: Stop Livy Session**, and **Fabric: Show Livy Sessions**. The
+**Sessions** pane shows live and pending sessions linked to your account
+in this VS Code workspace on the current Lakehouse. Expand a row for details.
+Use **Join** to reconnect to a compatible saved session without starting
+compute, or **Terminate** to stop a session.
 
 ## 6. Use your own Python package
 

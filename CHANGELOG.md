@@ -6,6 +6,12 @@ workflow; each GitHub Release carries the matching `.vsix`.
 
 ## Unreleased
 
+- **Livy sessions** — expand **Configuration → Session mode** for details,
+  or click the status indicator to open **Sessions**. Inspect live and
+  pending sessions linked to your account in this VS Code workspace,
+  reconnect to a compatible saved session or terminate one. Stopping
+  shared compute requires a separate warning. Use Fabric monitoring for
+  older sessions saved without an account.
 - **Lakehouses** — search workspace and Lakehouse names across accessible
   workspaces, including unopened ones. Hover over a workspace or right-click
   it to pin or unpin it. Pins stay at the top of the workspace list across

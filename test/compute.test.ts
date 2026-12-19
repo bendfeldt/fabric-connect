@@ -41,6 +41,7 @@ import type {
   FabricResponse,
   IFabricApiClient,
 } from "../src/core/types";
+import { LivySessionManager } from "../src/core/livySessionManager";
 
 const TENANT = "87654321-4321-4321-4321-cba987654321";
 const OTHER_TENANT = "99999999-4321-4321-4321-cba987654321";
@@ -869,6 +870,29 @@ test("the execution host to stop is the one plain files run on, Environment incl
   };
   assert.deepEqual(computeHost(compute), expected);
   assert.deepEqual(resolveLivyHost({ entity: "load.py", compute }), expected);
+  const sessions = new LivySessionManager(
+    {
+      request: async () =>
+        assert.fail("drawing status must not contact Fabric"),
+    },
+    new Map([
+      [
+        `livy-session/${compute.tenantId}/${compute.workspaceId}/${compute.lakehouseId}/${compute.environmentId}`,
+        "saved-id",
+      ],
+    ]),
+  );
+  const file = sessions.snapshot(computeHost(compute)!.target);
+  assert.equal(file.state, "Saved (unverified)");
+  assert.equal(file.livySessionId, "saved-id");
+  assert.equal(
+    sessions.snapshot({ ...expected.target, environmentId: undefined }).state,
+    "No session",
+  );
+  assert.equal(
+    sessions.snapshot({ ...expected.target, sessionScope: "A.Notebook" }).state,
+    "No session",
+  );
   assert.equal(computeHost(undefined), undefined);
   assert.equal(
     computeHost({ tenantId: compute.tenantId, capacityId: compute.capacityId }),
