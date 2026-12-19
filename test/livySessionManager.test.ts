@@ -140,6 +140,45 @@ test("the extension manager never reads, adopts or deletes legacy sessions while
   await blocked();
 });
 
+test("clearLegacyLinks deletes accountless saved sessions once and returns their IDs", () => {
+  const base = `${TARGET.tenantId}/${TARGET.workspaceId}/${TARGET.lakehouseId}`;
+  const scope = `notebook-${"a".repeat(64)}`;
+  const store = memoryStore({
+    [`livy-session/${base}`]: "7",
+    [`livy-session/${base}/setup-state`]: "{}",
+    [`livy-session/${base}/${scope}`]: "8",
+    [`livy-hc-session/${base}`]: "hc-1",
+    [`livy-hc-session/${base}/setup-state`]: "{}",
+    [`livy-session/${base}/orphan/setup-state`]: "{}",
+    [`livy-session/${base}/account-${"b".repeat(64)}`]: "9",
+    [`livy-session/${base}/account-${"b".repeat(64)}/setup-state`]: "{}",
+    "other/key": "x",
+  });
+  const api = scriptedApi([]);
+  const unscoped = manager(api, store);
+  unscoped.identityChanged("acct");
+  assert.deepEqual(unscoped.clearLegacyLinks(), [], "live accountless links");
+  const livy = new LivySessionManager(api, store, {
+    requireAccount: true,
+    pollIntervalMs: 0,
+    sleep: async () => undefined,
+  });
+  assert.deepEqual(livy.clearLegacyLinks(), []);
+  assert.equal(store.data.size, 9);
+  livy.identityChanged("acct");
+  assert.deepEqual(livy.clearLegacyLinks().sort(), ["7", "8", "hc-1"]);
+  assert.deepEqual(
+    [...store.data.keys()].sort(),
+    [
+      `livy-session/${base}/account-${"b".repeat(64)}`,
+      `livy-session/${base}/account-${"b".repeat(64)}/setup-state`,
+      "other/key",
+    ].sort(),
+  );
+  assert.deepEqual(livy.clearLegacyLinks(), []);
+  assert.deepEqual(api.calls, []);
+});
+
 test("notebooks on one host keep independent sessions and stop independently", async () => {
   const api = recoveryApi(() => undefined);
   const store = memoryStore();

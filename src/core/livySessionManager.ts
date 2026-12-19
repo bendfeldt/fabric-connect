@@ -361,6 +361,29 @@ export class LivySessionManager implements ILivySessionManager {
     this.changed();
   }
 
+  /**
+   * Deletes session links saved without an account (1.6.0 and earlier) and
+   * returns their IDs. They are cleared, never adopted or stopped: the account
+   * that started them is unknown and may be someone else using this folder.
+   */
+  clearLegacyLinks(): string[] {
+    // Without requireAccount, accountless keys are this run's live links.
+    if (!this.requireAccount || !this.accountKey) return [];
+    const ids = new Set<string>();
+    for (const key of [...(this.store.keys?.() ?? [])]) {
+      if (!/^livy-(?:hc-)?session\//.test(key) || key.includes("/account-")) {
+        continue;
+      }
+      if (!key.endsWith("/setup-state")) {
+        const id = livyId(this.store.get(key));
+        if (id) ids.add(id);
+        this.store.set(`${key}/setup-state`, undefined);
+      }
+      this.store.set(key, undefined);
+    }
+    return [...ids];
+  }
+
   private links(target: LivyTarget): SessionLink[] {
     if (!this.accountKey) return [];
     const result: SessionLink[] = [];
