@@ -130,22 +130,47 @@ export class SessionControls {
     );
     if (!match) {
       const forget = "Forget Locally";
+      const release = session.mode === "highConcurrency";
+      const anyway = release ? "Release Anyway" : "Stop Anyway";
+      // The handle stopSession DELETEs: the HC REPL handle, not the shared Livy session.
+      const handle = release ? session.hcId : session.livySessionId;
       const reason =
         rows === undefined
           ? "The host listing failed. Check Lakehouse access and retry."
           : "No unique active Spark session matched. Refresh Show Livy Sessions to check the host.";
       const answer = await vscode.window.showWarningMessage(
-        "Could not verify the tracked session. Forget the local handle only?",
+        `Could not verify the tracked session. ${label} anyway or forget the local handle?`,
         {
           modal: true,
-          detail: `${describeHost(host)}\nSession or handle: ${session.livySessionId ?? session.hcId}\n${reason}\nThis will not stop remote work.`,
+          detail: `${describeHost(host)}\nSession or handle: ${handle}\n${reason}\nForget Locally will not stop remote work. ${anyway} forgets the local handle, then sends the request to Fabric for it without verifying it on the host. If that request fails, remote work may still be running; verify in Fabric monitoring.`,
         },
         forget,
+        anyway,
       );
-      if (answer !== forget) return;
+      if (answer !== forget && answer !== anyway) return;
       if (!(await this.valid(context)) || !this.unchanged(context, session))
         return this.stale();
-      this.manager.forgetLocal(host.target, session.mode);
+      if (answer === forget)
+        return this.manager.forgetLocal(host.target, session.mode);
+      try {
+        await this.manager.stopSession(host.target, session.mode);
+        void vscode.window.showInformationMessage(
+          release
+            ? `Released REPL handle ${handle} on ${host.label}.`
+            : `Stopped or already gone on ${host.label}: ${handle}.`,
+        );
+      } catch (error) {
+        let cause = "Cause: unknown error.";
+        if (error instanceof StopPendingError)
+          cause = `Fabric accepted the request; ${release ? "release" : "stop"} pending.`;
+        else if (error instanceof Error) cause = `Cause: ${error.message}`;
+        const forgotten = this.manager.hasSession(host.target, session.mode)
+          ? ""
+          : " The local handle was forgotten.";
+        void vscode.window.showErrorMessage(
+          `${label} not confirmed for ${handle} on ${host.label}.${forgotten} ${cause} Check access and refresh Sessions or use Fabric monitoring to verify remote state.`,
+        );
+      }
       return;
     }
     if (session.mode === "isolated")

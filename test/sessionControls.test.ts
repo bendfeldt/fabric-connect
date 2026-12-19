@@ -435,6 +435,71 @@ test("direct Stop cancels a changed remote identity after confirmation and offer
   controller.dispose();
 });
 
+test("direct Stop can stop the tracked session anyway when the host listing fails", async () => {
+  const { controller, manager, state, controls, deletes } = setup();
+  await controller.waitForHost();
+  await manager.startSession(host.target, NEVER_CANCELLED);
+  state.fail = "/livySessions";
+  let choose = async () => {};
+  ui.showWarningMessage = async (_, __, ___, stop?: string) => {
+    await choose();
+    return stop;
+  };
+  choose = async () => {
+    state.resolve = async () => ({
+      ...host,
+      target: { ...host.target, lakehouseId: "other" },
+    });
+  };
+  await controls.stop();
+  assert.equal(manager.hasSession(host.target), true);
+  assert.deepEqual(deletes(), []);
+  state.resolve = async () => host;
+  choose = async () => {};
+  await controls.stop();
+  assert.equal(manager.hasSession(host.target), false);
+  assert.equal(deletes().length, 1);
+  assert.match(deletes()[0], /\/sessions\/session-id$/);
+  assert.match(notices.at(-1)!, /session-id/);
+  controller.dispose();
+});
+
+test("Release Anyway deletes only the tracked HC handle when the host listing fails", async () => {
+  const { controller, manager, state, controls, deletes } = setup();
+  state.mode = "highConcurrency";
+  await controller.refreshHostStatus();
+  await manager.startSession(host.target, NEVER_CANCELLED);
+  state.fail = "/livySessions";
+  ui.showWarningMessage = async (_, __, ___, release?: string) =>
+    release === "Release Anyway" ? release : undefined;
+  await controls.stop();
+  assert.equal(manager.hasSession(host.target), false);
+  assert.equal(deletes().length, 1);
+  assert.match(deletes()[0], /\/highConcurrencySessions\/handle$/);
+  assert.match(notices.at(-1)!, /Released REPL handle handle/);
+  controller.dispose();
+});
+
+test("Stop Anyway reports a pending or failed DELETE with its cause", async () => {
+  const { controller, manager, state, controls } = setup();
+  await controller.waitForHost();
+  state.rows = [];
+  ui.showWarningMessage = async (_, __, ___, stop?: string) => stop;
+  await manager.startSession(host.target, NEVER_CANCELLED);
+  state.deleteStatus = 202;
+  await controls.stop();
+  assert.match(
+    notices.at(-1)!,
+    /Stop Session not confirmed for session-id .*forgotten.*stop pending\./,
+  );
+  state.deleteStatus = 200;
+  await manager.startSession(host.target, NEVER_CANCELLED);
+  state.fail = "/sessions/session-id";
+  await controls.stop();
+  assert.match(notices.at(-1)!, /Cause: remote error/);
+  controller.dispose();
+});
+
 test("direct Stop rechecks saved isolated IDs, requires shared warning and can forget a terminal ID locally", async () => {
   const { controller, controls, manager, store, state, deletes } = setup();
   await manager.startSession(host.target, NEVER_CANCELLED);

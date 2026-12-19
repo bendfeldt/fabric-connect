@@ -368,9 +368,14 @@ Session behavior:
   empty answer, or a session that has ended, such as `dead` or `killed`). If the saved session cannot be checked (another HTTP
   error, a network error), the run fails, the saved session is kept and no
   new one starts. Run again to retry; if it keeps failing, run
-  **`Fabric: Stop Livy Session`**. If the extension cannot verify an isolated
-  session, **Forget Locally** drops only the local reference. It does not
-  stop remote compute.
+  **`Fabric: Stop Livy Session`**. If the extension cannot verify the tracked
+  session (for example, the host listing fails or lags), you can choose
+  **Forget Locally**, which drops only the local reference and does not stop
+  remote compute. You can also choose **Stop Anyway** (**Release Anyway** for a
+  high-concurrency REPL handle). It forgets the local reference first, then
+  sends the stop or release request for the tracked handle without verifying
+  it on the host. If that request fails, remote work may still be running; check
+  Fabric monitoring.
 - **Expired sessions** — a missing session (HTTP 404) or the specific
   HTTP 400 submission rejection reporting a matching terminal/dead session
   clears that local session reference. The failed code is not replayed.
