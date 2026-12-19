@@ -11,9 +11,12 @@ workflow; each GitHub Release carries the matching `.vsix`.
   pending sessions linked to your account in this VS Code workspace,
   reconnect to a compatible saved session or terminate one. Stopping
   shared compute requires a separate warning. Session IDs saved by earlier
-  versions without an account are cleared once after sign-in, with a notice listing
-  them; they aren't stopped, so check Fabric monitoring for any still
-  running.
+  versions without an account are cleared once after sign-in, with a notice
+  listing them; they aren't stopped, so check Fabric monitoring for any
+  still running. If the host listing can't verify your tracked session,
+  Stop offers **Stop Anyway** (**Release Anyway** for a high-concurrency
+  REPL). Session errors now name their cause, and signing in again with
+  the same account no longer interrupts running cells.
 - **Lakehouses** — search workspace and Lakehouse names across accessible
   workspaces, including unopened ones. Later searches reuse that listing;
   refreshing the view, clearing the filter or a sign-in change reads it
