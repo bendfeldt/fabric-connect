@@ -22,6 +22,7 @@ import {
 } from "./executionDiagnostics";
 import { type ApiClientLogger, isNetworkFailure } from "./fabricApiClient";
 import {
+  joinBlocked,
   livyBase,
   livyId,
   ordinaryDetailLimit,
@@ -432,6 +433,26 @@ export class LivySessionManager implements ILivySessionManager {
     );
   }
 
+  /** Settle pending stops whose Livy session the host reported as ended. */
+  private settleEndedStops(
+    target: LivyTarget,
+    pending: readonly {
+      selected: LinkedSession;
+      links: SessionLink[];
+      generation: number;
+    }[],
+    ended: readonly string[],
+  ): void {
+    for (const stop of pending) {
+      const id = stop.selected.livyId;
+      if (!ended.includes(id)) continue;
+      this.pendingStops.delete(pendingKey(target, id));
+      this.reconcileStop(target, id, stop.generation);
+      this.clearDetached(stop.links);
+      this.changed();
+    }
+  }
+
   async linkedSessions(
     target: LivyTarget,
     valid: () => boolean = () => true,
@@ -526,14 +547,7 @@ export class LivySessionManager implements ILivySessionManager {
         offset: incomplete && eligible.length > limit ? offset + limit - 1 : 0,
         pendingOffset: pending.length > 1 ? pendingOffset + 1 : 0,
       };
-    for (const stop of pending) {
-      const id = stop.selected.livyId;
-      if (!ended.includes(id)) continue;
-      this.pendingStops.delete(pendingKey(target, id));
-      this.reconcileStop(target, id, stop.generation);
-      this.clearDetached(stop.links);
-      this.changed();
-    }
+    this.settleEndedStops(target, pending, ended);
     const rows = verified.map(({ row, links, activity }): LinkedSession => {
       const stopPending = this.pendingStops.has(pendingKey(target, row.livyId));
       const active = links.find(
@@ -551,43 +565,6 @@ export class LivySessionManager implements ILivySessionManager {
         observed?.livySessionId === row.livyId &&
         observed.replId === active.replId;
       const replacing = links.some((candidate) => candidate.replacing);
-      const blocked = () => {
-        if (stopPending) return "Stop pending. Refresh to verify termination.";
-        if (current) return "Current";
-        if (this.sessions.has(activeKey) || this.sessions.has(otherKey))
-          return "Stop or release the current session first.";
-        if (!active)
-          return "Open the linked notebook or file host with the original mode and Environment.";
-        if (replacing || this.queues.has(activeKey))
-          return "Wait for local work to finish.";
-        if (activity !== "Idle" || (shared && active.hcState !== "Idle"))
-          return "Wait for idle compute and REPL.";
-        if (
-          row.isHighConcurrency !== shared ||
-          saved.some(
-            (other) =>
-              other.key !== link.key &&
-              other.mode === link.mode &&
-              other.id === link.id,
-          ) ||
-          links.some(
-            (other) =>
-              other.mode !== link.mode ||
-              other.environmentId !== link.environmentId ||
-              (other !== link &&
-                (!shared ||
-                  other.id === link.id ||
-                  other.replId === link.replId)),
-          )
-        )
-          return "Session mode or link compatibility could not be verified.";
-        if (
-          this.options.remoteModules?.() === false ||
-          this.store.get(`${activeKey}/setup-state`) !== undefined
-        )
-          return "Module setup cannot be verified. Use Run to check setup.";
-        return undefined;
-      };
       const session = Object.freeze({
         ...row,
         hasHcLink: links.some(
@@ -602,7 +579,21 @@ export class LivySessionManager implements ILivySessionManager {
         replacing,
         current,
         activeScope: !!active,
-        joinBlocked: blocked(),
+        joinBlocked: joinBlocked({
+          stopPending,
+          current,
+          localSession:
+            this.sessions.has(activeKey) || this.sessions.has(otherKey),
+          active,
+          link,
+          links,
+          saved,
+          localWork: replacing || this.queues.has(activeKey),
+          activity,
+          isHighConcurrency: row.isHighConcurrency,
+          remoteModules: this.options.remoteModules?.(),
+          setupState: this.store.get(`${activeKey}/setup-state`) !== undefined,
+        }),
       });
       this.selections.set(session, {
         identity,

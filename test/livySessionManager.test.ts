@@ -3,6 +3,11 @@ import { test } from "node:test";
 import { AuthError, FabricApiError, LivyError } from "../src/core/errors";
 import { ExecutionDiagnostics } from "../src/core/executionDiagnostics";
 import { FabricApiClient } from "../src/core/fabricApiClient";
+import {
+  joinBlocked,
+  type JoinInput,
+  type SessionLink,
+} from "../src/core/livyCatalog";
 import { computeHost } from "../src/core/livyHost";
 import {
   LivySessionManager,
@@ -3947,4 +3952,102 @@ test("cancelling a restart queued behind another restart returns at once", async
   await first;
   assert.equal(log.filter((line) => line.startsWith("acquire")).length, 2);
   assert.ok(log.includes("delete hc-1"));
+});
+
+test("joinBlocked applies each rule in order with its message", () => {
+  const hc: SessionLink = {
+    key: "active",
+    mode: "highConcurrency",
+    id: "hc-1",
+    environmentId: "env",
+    generation: 1,
+    replacing: false,
+    replId: "repl-1",
+    hcState: "Idle",
+  };
+  const ok: JoinInput = {
+    stopPending: false,
+    current: false,
+    localSession: false,
+    active: hc,
+    link: hc,
+    links: [hc],
+    saved: [hc],
+    localWork: false,
+    activity: "Idle",
+    isHighConcurrency: true,
+    remoteModules: true,
+    setupState: false,
+  };
+  const blocked = (change: Partial<JoinInput>) =>
+    joinBlocked({ ...ok, ...change });
+  const mismatch = "Session mode or link compatibility could not be verified.";
+  const setup = "Module setup cannot be verified. Use Run to check setup.";
+  assert.equal(joinBlocked(ok), undefined);
+  // Precedence: each earlier rule wins over every later one.
+  assert.equal(
+    blocked({ stopPending: true, current: true, localSession: true }),
+    "Stop pending. Refresh to verify termination.",
+  );
+  assert.equal(blocked({ current: true, localSession: true }), "Current");
+  assert.equal(
+    blocked({ localSession: true, active: undefined }),
+    "Stop or release the current session first.",
+  );
+  assert.equal(
+    blocked({ active: undefined, localWork: true }),
+    "Open the linked notebook or file host with the original mode and Environment.",
+  );
+  assert.equal(
+    blocked({ localWork: true, activity: "Busy" }),
+    "Wait for local work to finish.",
+  );
+  assert.equal(
+    blocked({ activity: "Busy", isHighConcurrency: false }),
+    "Wait for idle compute and REPL.",
+  );
+  assert.equal(
+    blocked({ active: { ...hc, hcState: "Busy" } }),
+    "Wait for idle compute and REPL.",
+  );
+  assert.equal(
+    blocked({ isHighConcurrency: false, remoteModules: false }),
+    mismatch,
+  );
+  assert.equal(blocked({ saved: [hc, { ...hc, key: "other" }] }), mismatch);
+  assert.equal(
+    blocked({ links: [hc, { ...hc, key: "x", environmentId: "e2" }] }),
+    mismatch,
+  );
+  assert.equal(
+    blocked({ links: [hc, { ...hc, key: "x", id: "hc-2" }] }),
+    mismatch,
+  );
+  // Distinct HC siblings on separate REPLs are compatible.
+  assert.equal(
+    blocked({ links: [hc, { ...hc, key: "x", id: "hc-2", replId: "r2" }] }),
+    undefined,
+  );
+  const isolated: SessionLink = { ...hc, mode: "isolated", hcState: "Busy" };
+  assert.equal(
+    blocked({
+      active: isolated,
+      link: isolated,
+      links: [isolated],
+      isHighConcurrency: false,
+    }),
+    undefined,
+  );
+  assert.equal(
+    blocked({
+      active: isolated,
+      link: isolated,
+      links: [isolated, { ...isolated, key: "x", id: "s2", replId: "r2" }],
+      isHighConcurrency: false,
+    }),
+    mismatch,
+  );
+  assert.equal(blocked({ remoteModules: false }), setup);
+  assert.equal(blocked({ setupState: true }), setup);
+  assert.equal(blocked({ remoteModules: undefined }), undefined);
 });
