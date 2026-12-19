@@ -15,8 +15,7 @@ workflow; each GitHub Release carries the matching `.vsix`.
   listing them; they aren't stopped, so check Fabric monitoring for any
   still running. If the host listing can't verify your tracked session,
   Stop offers **Stop Anyway** (**Release Anyway** for a high-concurrency
-  REPL). Session errors now name their cause, and signing in again with
-  the same account no longer interrupts running cells.
+  REPL).
 - **Lakehouses** — search workspace and Lakehouse names across accessible
   workspaces, including unopened ones. Later searches reuse that listing;
   refreshing the view, clearing the filter or a sign-in change reads it
